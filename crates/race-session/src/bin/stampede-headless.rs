@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use decented_net::migration::SessionImage;
+use decented_net::nat::addr::canonical;
+use decented_net::nat::candidates::{advertised_candidates, dialable, CandidateKind, MAX_CANDIDATE_ADDRS};
+use decented_net::rendezvous::Candidate;
 use decented_net::{Identity, NetConfig};
 use nostr::Keys;
 use race_core::{Input, RacePhase};
@@ -63,7 +66,10 @@ struct Args {
     online: bool,
     /// `--relay`, in order; empty = the default relay list.
     relays: Vec<String>,
+    stun: Option<String>,
+    no_upnp: bool,
     quic_port: u16,
+    relay_ingress: Option<SocketAddr>,
     advertise: Vec<SocketAddr>,
     advertise_only: bool,
     /// `--status`: where the status page listens.
@@ -78,17 +84,22 @@ const HELP: &str = "stampede-headless net-report --test-identity (--addr IP:PORT
 stampede-headless --bench [--bots 8] [--rooms N] [--seconds 60] [--seed 42] [--laps 3]
 stampede-headless --smoke [--players 8]
 stampede-headless --lan --test-identity [--name NAME] [--players N] [--bots N] [--seconds 60] [--lan-port PORT]
-stampede-headless --online --test-identity [--data-dir DIR] [--relay wss://URL]... [--quic-port PORT] [--advertise IP:PORT]... [--advertise-only] [--status ADDR:PORT [--status-host NAME]] [--name NAME] [--players N] [--bots N] [--seconds 0] [--lan-port PORT]
+stampede-headless --online --test-identity [--data-dir DIR] [--relay wss://URL]... [--stun HOST:PORT] [--no-upnp] [--quic-port PORT] [--relay-ingress IP:PORT] [--advertise IP:PORT]... [--advertise-only] [--status ADDR:PORT [--status-host NAME]] [--name NAME] [--players N] [--bots N] [--seconds 0] [--lan-port PORT]
 stampede-headless --migration-host --test-identity --data-dir DIR --standby PUBKEY_HEX|any [--lobby-seconds 30] [--lan-port PORT] [--players 8] [--bots 0] [--laps 3] [--seconds 60]
 
 --online is a --lan room that is also open to phones anywhere by its 6-letter room code, a Keep.
   The room stays open between races: 30 s after the results, or as soon as everyone has left,
   it returns to the lobby so the code can be joined again.
   --relay URL        a wss:// relay for the room code (repeatable; default: the app's relay list)
-  --quic-port PORT   the UDP port the room listens on (0 = any); set it to a forwarded port
+  --stun HOST:PORT   replace the default STUN observers with one hostname or IP and UDP port
+                     (use [IPv6]:PORT for IPv6)
+  --no-upnp          host without requesting a router UDP mapping
+  --quic-port PORT   the UDP port the room listens on (0 = any); set it to the forward's destination port
+  --relay-ingress IP:PORT  advertise an operator-run UDP relay (public unicast IP, port >= 1024)
+                     forwarding to the room's fixed --quic-port; use a separate address from --advertise
   --advertise IP:PORT  also announce this address, e.g. a router or VPN port forward (repeatable)
-  --advertise-only   announce only the --advertise addresses (no LAN, STUN, UPnP or IPv6 discovery,
-                     no nearby beacon)
+  --advertise-only   announce only --advertise and --relay-ingress addresses, with LAN, STUN,
+                     UPnP and IPv6 discovery and the nearby beacon disabled
                      STAMPEDE_ADVERTISE=IP:PORT[,IP:PORT] in the environment adds to --advertise
   --players N        start a race once N humans are in and every human is ready (bots fill the
                      grid); default 1 with --online, 8 with --lan
@@ -258,7 +269,10 @@ fn parse_args(
         lobby_seconds: 30,
         online: false,
         relays: Vec::new(),
+        stun: None,
+        no_upnp: false,
         quic_port: 0,
+        relay_ingress: None,
         advertise: Vec::new(),
         advertise_only: false,
         status: None,
@@ -294,13 +308,18 @@ fn parse_args(
                 result.advertise_only = true;
                 continue;
             }
+            "--no-upnp" => {
+                result.no_upnp = true;
+                continue;
+            }
             "--help" | "-h" => {
                 result.help = true;
                 return Ok(result);
             }
             "--bots" | "--players" | "--rooms" | "--seconds" | "--seed" | "--laps" | "--name"
             | "--lan-port" | "--data-dir" | "--standby" | "--lobby-seconds" | "--relay"
-            | "--quic-port" | "--advertise" | "--status" | "--status-host" => input
+            | "--quic-port" | "--advertise" | "--status" | "--status-host" | "--stun"
+            | "--relay-ingress" => input
                 .next()
                 .ok_or_else(|| format!("Missing value for {flag}"))?,
             _ => {
@@ -345,7 +364,9 @@ fn parse_args(
                     result.relays.push(relay);
                 }
             }
+            "--stun" => set_stun(&mut result.stun, value)?,
             "--quic-port" => result.quic_port = value.parse().map_err(|_| invalid())?,
+            "--relay-ingress" => result.relay_ingress = Some(value.parse().map_err(|_| invalid())?),
             "--advertise" => {
                 let address: SocketAddr = value.parse().map_err(|_| invalid())?;
                 if !result.advertise.contains(&address) {
@@ -387,10 +408,16 @@ fn parse_args(
         }
     };
     if !result.online
-        && (!result.relays.is_empty() || !result.advertise.is_empty() || result.advertise_only)
+        && (!result.relays.is_empty()
+            || result.stun.is_some()
+            || result.no_upnp
+            || result.relay_ingress.is_some()
+            || !result.advertise.is_empty()
+            || result.advertise_only)
     {
-        return Err("--relay, --advertise and --advertise-only need --online".into());
+        return Err("--relay, --stun, --no-upnp, --relay-ingress and --advertise options need --online".into());
     }
+    validate_advertise(&result)?;
     if result.status_host.is_some() && result.status.is_none() {
         return Err("--status-host needs --status".into());
     }
@@ -398,8 +425,8 @@ fn parse_args(
     if result.online && !result.players_set {
         result.players = 1;
     }
-    if result.advertise_only && result.advertise.is_empty() {
-        return Err("--advertise-only needs at least one --advertise".into());
+    if result.advertise_only && result.advertise.is_empty() && result.relay_ingress.is_none() {
+        return Err("--advertise-only needs --advertise or --relay-ingress".into());
     }
     if result.mode != Mode::Lan && (result.quic_port != 0 || result.status.is_some()) {
         return Err("--quic-port and --status need --lan or --online".into());
@@ -640,9 +667,50 @@ impl HostTransport for NetworkHost {
     }
 }
 
-/// The room's network settings: nearby only (no relays, no STUN) unless
-/// `--online`, then the relays and STUN as the app has them, with the
-/// `--relay`, `--quic-port` and `--advertise` choices.
+fn set_stun(stun: &mut Option<String>, endpoint: String) -> Result<(), String> {
+    if stun.is_some() {
+        return Err("Use --stun only once".into());
+    }
+    let valid = endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let hostname = name.len() <= 253 && name.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+        port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<std::num::NonZeroU16>().is_ok()
+            && (hostname || endpoint.parse::<SocketAddr>().is_ok())
+    });
+    if !valid {
+        return Err("--stun needs a hostname or IP with a nonzero UDP port (use [IPv6]:PORT for IPv6)".into());
+    }
+    *stun = Some(endpoint);
+    Ok(())
+}
+
+fn validate_advertise(args: &Args) -> Result<(), String> {
+    if args.quic_port == 0 && (args.relay_ingress.is_some() || !args.advertise.is_empty()) {
+        return Err("--relay-ingress and --advertise (including STAMPEDE_ADVERTISE) need a fixed --quic-port".into());
+    }
+    let direct = advertised_candidates(&args.advertise)
+        .map_err(|error| format!("Invalid --advertise or {ADVERTISE_ENV}: {error}"))?;
+    if let Some(ingress) = args.relay_ingress {
+        let relay = Candidate { kind: "relay".into(), addr: canonical(ingress).to_string() };
+        if dialable(std::slice::from_ref(&relay)).is_empty() {
+            return Err("--relay-ingress needs a public unicast IP and UDP port >= 1024".into());
+        }
+        if direct.iter().any(|candidate| candidate.addr == relay.addr) {
+            return Err("--relay-ingress repeats a direct address from --advertise or STAMPEDE_ADVERTISE".into());
+        }
+        if direct.len() == MAX_CANDIDATE_ADDRS {
+            return Err(format!("--advertise and --relay-ingress allow {MAX_CANDIDATE_ADDRS} addresses in total"));
+        }
+    }
+    Ok(())
+}
+
+/// Use app defaults for online rooms unless the operator supplies endpoints.
 fn room_net(args: &Args) -> NetConfig {
     let mut net = race_session::net_config(std::env::temp_dir());
     if args.online {
@@ -654,7 +722,12 @@ fn room_net(args: &Args) -> NetConfig {
     } else {
         net = net.lan_only();
     }
+    if let Some(stun) = &args.stun {
+        net.stun = vec![stun.clone()];
+    }
+    net.vpn_active |= args.no_upnp;
     net.quic_port = args.quic_port;
+    net.advertise_relay = args.relay_ingress;
     net.advertise = args.advertise.clone();
     net.advertise_only = args.advertise_only;
     net.host_has_player = false;
@@ -741,6 +814,17 @@ fn reopen_room(
     )
 }
 
+/// The addresses from the listener, or the configured addresses if the line was missed.
+fn announced_addresses(args: &Args) -> Vec<(String, String)> {
+    let addresses = keep::announced();
+    if !addresses.is_empty() {
+        return addresses;
+    }
+    args.advertise.iter().map(|addr| ("advertise".into(), addr.to_string()))
+        .chain(args.relay_ingress.map(|addr| ("relay".into(), addr.to_string())))
+        .collect()
+}
+
 /// What the status page shows of a room.
 fn snapshot(
     args: &Args,
@@ -750,10 +834,6 @@ fn snapshot(
     races: u64,
 ) -> status::Snapshot {
     let host = &room.host;
-    let mut addresses = keep::announced();
-    if addresses.is_empty() {
-        addresses = args.advertise.iter().map(|a| ("advertise".to_string(), a.to_string())).collect();
-    }
     status::Snapshot {
         code: Some(room.code.clone()),
         online: args.online,
@@ -765,7 +845,7 @@ fn snapshot(
         players: host.lobby_view().seats.into_iter().filter(|s| !s.bot).map(|s| s.name).collect(),
         races,
         relays,
-        addresses,
+        addresses: announced_addresses(args),
         invites: None,
         invites_problem: None,
         now: 0,
@@ -788,6 +868,14 @@ fn open_room(
     }
     let mut host = HostAuthority::new_headless(Box::new(link.clone()), config(args, 0));
     let (address, token, code) = listening(&mut host, &link, now)?;
+    if args.stun.is_some() && !args.advertise_only {
+        let network = link.0.lock().unwrap();
+        if network.handle().is_some_and(|handle| {
+            !handle.announced().iter().any(|candidate| candidate.kind == CandidateKind::Stun.as_str())
+        }) {
+            eprintln!("Warning: --stun produced no advertised STUN candidate");
+        }
+    }
     Ok(Room {
         link,
         host,
@@ -1182,14 +1270,9 @@ fn ready_json(args: &Args, host_pubkey: &str, code: &str, relays: (usize, usize)
         event["room_code"] = code.into();
     }
     if args.online {
-        let mut candidates = keep::announced();
-        if candidates.is_empty() {
-            // The listening line was not read: say what was configured.
-            candidates = args.advertise.iter().map(|a| ("advertise".to_string(), a.to_string())).collect();
-        }
         event["relays_connected"] = relays.0.into();
         event["relays_total"] = relays.1.into();
-        event["candidates"] = candidates
+        event["candidates"] = announced_addresses(args)
             .into_iter()
             .map(|(kind, addr)| json!({"kind":kind,"addr":addr}))
             .collect();
@@ -1820,9 +1903,58 @@ mod tests {
     }
 
     #[test]
+    fn online_udp_relay_keeps_direct_discovery_with_an_operator_stun_observer() {
+        let args = parse(
+            "--online --test-identity --no-upnp --stun stun.example:3478 \
+             --quic-port 47800 --relay-ingress 81.2.69.160:47801",
+        )
+        .unwrap();
+        let net = room_net(&args);
+        assert_eq!(net.stun, ["stun.example:3478"]);
+        assert!(net.vpn_active);
+        assert_eq!(net.quic_port, 47800);
+        assert_eq!(net.advertise_relay, Some("81.2.69.160:47801".parse().unwrap()));
+        assert!(!net.advertise_only);
+        assert!(refused("--online --test-identity --relay-ingress 81.2.69.160:47801")
+            .contains("--quic-port"));
+        assert!(refused("--lan --test-identity --stun stun.example:3478").contains("--online"));
+        let ready = ready_json(&args, "ab", "KWTQPM", (1, 1));
+        assert_eq!(ready["candidates"], json!([{"kind":"relay", "addr":"81.2.69.160:47801"}]));
+    }
+
+    #[test]
+    fn relay_ingress_must_be_public_and_separate_from_direct_addresses() {
+        let prefix = "--online --test-identity --quic-port 47800";
+        for endpoint in ["203.0.113.10:47801", "192.168.1.4:47801", "81.2.69.160:443"] {
+            let why = refused(&format!("{prefix} --relay-ingress {endpoint}"));
+            assert!(why.contains("--relay-ingress needs a public unicast IP"), "{why}");
+        }
+        let args = format!("{prefix} --relay-ingress 81.2.69.160:47801");
+        let why = parse_args(args.split_whitespace().map(String::from), Some("[::ffff:81.2.69.160]:47801".into()))
+            .err().unwrap();
+        assert!(why.contains("--relay-ingress repeats a direct address"), "{why}");
+        assert!(parse(&format!("{prefix} --relay-ingress [2a00:1450::1]:47801")).is_ok());
+    }
+
+    #[test]
+    fn stun_takes_one_host_and_a_port() {
+        let prefix = "--online --test-identity --stun";
+        for good in ["stun.example:3478", "stun.example.:3478", "192.0.2.8:3478", "[2001:db8::1]:3478"] {
+            assert_eq!(parse(&format!("{prefix} {good}")).unwrap().stun.as_deref(), Some(good));
+        }
+        for bad in [
+            "stun:stun.example:3478", "https://host:3478", "a:3478,b:3478", "2001:db8::1",
+            "host:0", "host:+3478", "host:65536", "-host:3478", "host..invalid:3478",
+        ] {
+            assert!(refused(&format!("{prefix} {bad}")).contains("--stun needs"), "{bad}");
+        }
+        assert_eq!(refused(&format!("{prefix} a:3478 --stun b:3478")), "Use --stun only once");
+    }
+
+    #[test]
     fn port_advertise_and_status_flags() {
         let args = parse(
-            "--online --test-identity --quic-port 47800 --advertise 203.0.113.9:47800 --advertise [2001:db8::1]:47800 --advertise 203.0.113.9:47800 --status 127.0.0.1:8780",
+            "--online --test-identity --quic-port 47800 --advertise 192.168.1.5:47800 --advertise [fd00::1]:47800 --advertise 192.168.1.5:47800 --status 127.0.0.1:8780",
         )
         .unwrap();
         assert_eq!(args.quic_port, 47800);
@@ -1832,12 +1964,13 @@ mod tests {
         assert_eq!(net.quic_port, 47800);
         assert_eq!(net.advertise, args.advertise);
         assert!(!net.advertise_only);
-        let only = parse("--online --test-identity --advertise 192.168.1.5:47800 --advertise-only").unwrap();
+        let only = parse("--online --test-identity --quic-port 47800 --advertise 192.168.1.5:47800 --advertise-only").unwrap();
         assert!(room_net(&only).advertise_only);
         assert!(refused("--online --test-identity --advertise-only").contains("--advertise"));
         assert!(refused("--lan --test-identity --advertise 192.168.1.5:47800").contains("--online"));
         assert!(refused("--lan --test-identity --advertise-only").contains("--online"));
         assert!(refused("--online --test-identity --advertise 1.2.3.4").contains("--advertise"));
+        assert!(refused("--online --test-identity --advertise 192.168.1.5:47800").contains("--quic-port"));
         assert!(refused("--online --test-identity --quic-port 70000").contains("--quic-port"));
         assert!(refused("--online --test-identity --status nonsense").contains("--status"));
         assert!(refused("--smoke --quic-port 5000").contains("--lan or --online"));
@@ -1846,18 +1979,19 @@ mod tests {
         let env = |line: &str, value: &str| {
             parse_args(line.split_whitespace().map(String::from), Some(value.to_string()))
         };
-        let only_env = "--online --test-identity --advertise-only";
-        let from_env = env(only_env, "192.0.2.10:47800").unwrap();
-        assert_eq!(from_env.advertise, vec!["192.0.2.10:47800".parse().unwrap()]);
+        let only_env = "--online --test-identity --quic-port 47800 --advertise-only";
+        let from_env = env(only_env, "192.168.1.5:47800").unwrap();
+        assert_eq!(from_env.advertise, vec!["192.168.1.5:47800".parse().unwrap()]);
         assert!(room_net(&from_env).advertise_only);
         let both = env(
-            "--online --test-identity --advertise 192.0.2.10:47800",
-            " 192.0.2.10:47800 , [2001:db8::1]:47800 ,",
+            "--online --test-identity --quic-port 47800 --advertise 192.168.1.5:47800",
+            " 192.168.1.5:47800 , [fd00::1]:47800 ,",
         )
         .unwrap();
         assert_eq!(both.advertise.len(), 2);
         assert!(env(only_env, "").err().unwrap().contains("--advertise"));
         assert!(env(only_env, ":47800").err().unwrap().contains(ADVERTISE_ENV));
+        assert!(env("--online --test-identity", "192.168.1.5:47800").err().unwrap().contains("--quic-port"));
         assert!(env("--lan --test-identity", "192.0.2.10:47800").err().unwrap().contains("--online"));
         // A fixed port and a status page also work on a plain LAN room.
         assert!(parse("--lan --test-identity --quic-port 47800 --status 127.0.0.1:8780").is_ok());
@@ -1878,7 +2012,8 @@ mod tests {
         assert!(parse("-h").unwrap().help);
         assert!(parse("--bogus --help").is_err());
         for flag in [
-            "--online", "--relay", "--quic-port", "--advertise ", "--advertise-only", "STAMPEDE_ADVERTISE", "--seconds 0", "--status",
+            "--online", "--relay URL", "--stun HOST:PORT", "--no-upnp", "--relay-ingress IP:PORT",
+            "--quic-port", "--advertise ", "--advertise-only", "STAMPEDE_ADVERTISE", "--seconds 0", "--status",
             "--data-dir DIR", "New guest pass", "New personal invite", "stampede://keep/<Keep key>/<secret>",
             "A guest pass works for the first person who uses it, until it expires",
         ] {
