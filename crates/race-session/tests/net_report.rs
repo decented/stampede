@@ -239,3 +239,6 @@ fn check(out: &str, err: &str, ok: bool, addr: &str, token: &str) -> Result<Stri
     }
     Ok(out.trim().to_string())
 }
+
+#[path = "net_report/queue.rs"]
+mod queue;
