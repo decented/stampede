@@ -339,19 +339,20 @@ impl Controller {
         let held_btn = |this: &Controller, b: Btn| this.claims.iter().any(|(_, c)| *c == Claim::Btn(b));
         let key = |ks: &[KeyCode]| keys.any_held(ks);
         let kp = |ks: &[KeyCode]| ks.iter().any(|&k| keys.pressed(k));
-        if kp(&[KeyCode::Space]) {
+        let phone = crate::joystick::poll();
+        if phone.pressed & 1 != 0 || kp(&[KeyCode::Space]) {
             self.latch_jump = true;
         }
-        if kp(&[KeyCode::KeyK]) {
+        if phone.pressed & 4 != 0 || kp(&[KeyCode::KeyK]) {
             self.latch_item = true;
         }
-        if kp(&[KeyCode::KeyC]) {
+        if phone.pressed & 32 != 0 || kp(&[KeyCode::KeyC]) {
             out.camera = true;
         }
         if kp(&[KeyCode::KeyP]) {
             out.pause = true;
         }
-        any_press |= keys_any_pressed(keys);
+        any_press |= keys_any_pressed(keys) || phone.pressed & 15 != 0;
 
         // Steering target from buttons, keys or pad.
         let kb = (key(&[KeyCode::ArrowRight, KeyCode::KeyD]) as i32 - key(&[KeyCode::ArrowLeft, KeyCode::KeyA]) as i32) as f32;
@@ -363,6 +364,8 @@ impl Controller {
         } else if self.pad_center.is_some() {
             // Smoothed but responsive: ~22 ms time constant.
             self.steer += (pad_raw - self.steer) * (1.0 - (-dt / 0.022).exp());
+        } else if phone.connected {
+            self.steer = f32::from(phone.axes[0]) / 127.0;
         } else if cfg.steer_mode == SteerMode::Tilt && self.tilt.is_some() {
             self.steer = self.tilt.unwrap_or(0.0);
         } else {
@@ -373,7 +376,7 @@ impl Controller {
         // Look back: button, key, or two empty fingers on the free half.
         let aux = self.claims.iter().filter(|(_, c)| *c == Claim::Aux).count();
         self.aux_t = if aux >= 2 { self.aux_t + dt } else { 0.0 };
-        let look_back = held_btn(self, Btn::LookBack) || key(&[KeyCode::KeyB]) || self.aux_t >= AUX_HOLD;
+        let look_back = phone.held & 16 != 0 || held_btn(self, Btn::LookBack) || key(&[KeyCode::KeyB]) || self.aux_t >= AUX_HOLD;
 
         // A countdown tap can still earn a start boost. Racing is always full throttle.
         let throttle = if let Some(left) = countdown_left {
@@ -385,10 +388,10 @@ impl Controller {
             steer: self.steer.clamp(-1.0, 1.0),
             throttle,
             brake: false,
-            drift: held_btn(self, Btn::Drift) || key(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-            jump: held_btn(self, Btn::Jump) || key(&[KeyCode::Space]),
-            laser: held_btn(self, Btn::Laser) || key(&[KeyCode::KeyJ]),
-            item: held_btn(self, Btn::Item) || key(&[KeyCode::KeyK]),
+            drift: phone.held & 2 != 0 || held_btn(self, Btn::Drift) || key(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+            jump: phone.held & 1 != 0 || held_btn(self, Btn::Jump) || key(&[KeyCode::Space]),
+            laser: phone.held & 8 != 0 || held_btn(self, Btn::Laser) || key(&[KeyCode::KeyJ]),
+            item: phone.held & 4 != 0 || held_btn(self, Btn::Item) || key(&[KeyCode::KeyK]),
             bash: false,
             look_back,
         };
