@@ -946,3 +946,47 @@ state rollback. Disconnects produce a subsequent ordered `Left`. Checkpoint only
 after a completed tick; restore into a fresh instance using the same config.
 The Rust adapter enforces its semantic/output bounds; component lifting and
 platform isolation remain the runtime's responsibility.
+
+### Snapshot queue comparison (2026-12-13)
+
+Stampede sets a 3,072-byte lossy send queue per connection on clients and
+hosts. Keep listeners own their queue setting. Reliable messages and the
+Fray default are unchanged. This is a freshness trade-off when a link cannot
+carry the snapshots being generated.
+
+Run the real-time comparison on an otherwise idle machine.
+
+```sh
+cargo test --locked -p race-session --test net_report compare_snapshot_queues -- --ignored --nocapture
+```
+
+The test uses a real headless authority, three bots and one remote bot over
+QUIC, seed 7, 20 ms delay each way. It samples the newest decoded simulation
+tick against the authority's current tick every 10 ms after warm-up. Ages
+are whole ticks at 60 Hz, converted to milliseconds and rounded down.
+The downstream cap is half the measured uncapped receive rate with a 4 KiB
+shaper queue. Counts cover 15 seconds. Starved ticks count missing input
+at simulation time. They do not count packets.
+
+Results on an arm64 M4 with the optimised test binary, Rust 1.94.1, starting
+from game revision `8a69d7c` with Fray `13ca7c6`. The capped settings run in
+both orders. Rows follow execution order.
+
+| Queue bytes | Down B/s | Snapshots received/sent | Median age ms | p99 age ms | Starved ticks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 262144 | uncapped | 450/450 | 33 | 50 | 0 |
+| 262144 | 9806 | 244/450 | 3150 | 6133 | 0 |
+| 8448 | 9806 | 241/449 | 766 | 900 | 2 |
+| 3072 | 9806 | 242/450 | 500 | 616 | 0 |
+| 3072 | 9806 | 242/450 | 483 | 616 | 0 |
+| 8448 | 9806 | 242/450 | 766 | 916 | 0 |
+| 262144 | 9806 | 244/446 | 3150 | 5883 | 9 |
+| 3072 | uncapped | 450/450 | 33 | 50 | 0 |
+
+Two earlier laptop runs had capped p99 ages of 6,100–6,150 ms at 262,144
+bytes, 916–933 ms at 8,448 bytes and 616–633 ms at 3,072 bytes. Uncapped
+p99 was 66 ms for both queues on the first run. The repeat had 116 ms
+and 45 starved ticks on the small queue against 66 ms and eight on the
+default. The M4 run did not reproduce that increase. The constrained path
+still loses nearly half its snapshots. Test input loss and jitter separately
+on real paths before making a broader responsiveness claim.

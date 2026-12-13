@@ -26,7 +26,11 @@ pub const APP_TAG: &str = "stampede";
 
 /// Network settings for Stampede with the data dir where the identity key lives.
 pub fn net_config(data_dir: impl AsRef<Path>) -> NetConfig {
-    NetConfig::new(data_dir.as_ref(), APP_TAG)
+    let mut net = NetConfig::new(data_dir.as_ref(), APP_TAG);
+    // Each racer gets one current snapshot at a time. Inputs also repeat
+    // recent samples. Prefer fresh state if either direction falls behind.
+    net.lossy_send_queue_bytes = 3072;
+    net
 }
 
 /// This install's network identity (created on first use, stored in `data_dir`).

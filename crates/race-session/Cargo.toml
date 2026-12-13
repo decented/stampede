@@ -42,6 +42,7 @@ name = "headless"
 required-features = ["headless"]
 
 [dev-dependencies]
+fray-netlab = { git = "https://github.com/forgesworn/fray", rev = "13ca7c6eaa714a22fe414afda0549d9e215af397" }
 # The owner smoke example (examples/k1d_owner_smoke.rs) makes its wraps with
 # nostr's own NIP-59 code, so it cross-checks the Keep's hand-written wrap.
 nostr = { version = "=0.44.8", default-features = false, features = ["std", "nip44", "nip59"] }
