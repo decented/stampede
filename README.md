@@ -3,10 +3,11 @@
 Laser-eyed ostrich racing: a Mario Kart-style arcade racer, native Rust, no
 game engine. Android (arm64) and desktop Linux from one codebase.
 
-Android builds are on the [GitHub releases](https://github.com/decented/stampede/releases)
-page and on Zapstore, and an installed copy offers new versions in-app. On Linux,
-build from source ([Desktop](#desktop)) or make a package
-([Linux packages](#linux-packages-deb-and-appimage)).
+Builds are on the [GitHub releases](https://github.com/decented/stampede/releases)
+page: the Android APK, and an AppImage and a .deb for x86_64 Linux. The APK is
+also on Zapstore, and an installed copy offers new versions in-app; the Linux
+packages do not update themselves. To build from source, see
+[Desktop](#desktop) and [Linux packages](#linux-packages-deb-and-appimage).
 
 ## Layout
 
@@ -193,8 +194,8 @@ adb shell am start -a android.intent.action.VIEW -d "stampede://join#KWTQPM" org
 
 ## Releases
 
-Only the Android APK is released. A release goes to three places, and each is
-a separate step:
+A release is the Android APK plus, for x86_64 Linux, an AppImage and a .deb.
+The APK goes to three places, and each is a separate step:
 
 1. **Version.** Bump `version` in `Cargo.toml` and
    `qualification/guest/Cargo.toml`, then refresh both lock files
@@ -202,7 +203,10 @@ a separate step:
    from the version: major * 1,000,000 + minor * 1,000 + patch.
 2. **Build.** `tools/build-apk.sh` from a clean checkout of the version
    commit, with the release keystore in place. Tag that commit `vX.Y.Z`.
-3. **GitHub release** `vX.Y.Z`, with the APK attached.
+3. **GitHub release** `vX.Y.Z`, with the APK attached, and the AppImage and
+   .deb built from the same commit (`tools/linux/build-deb.sh`, then
+   `SKIP_BUILD=1 tools/linux/build-appimage.sh`). The Linux packages go
+   nowhere else. Put each file's sha256 in the release notes.
 4. **Zapstore.** `zsp publish` reads `zapstore.yaml`.
 5. **In-app updates.** Installed copies and other games' More games screens
    do not read Zapstore or GitHub. They read a signed announcement (Nostr kind
