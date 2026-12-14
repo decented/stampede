@@ -1,0 +1,29 @@
+# Stampede
+
+> Laser-eyed ostrich racing: an arcade kart racer in native Rust with no game engine, for Android (arm64) and desktop Linux. Multiplayer runs on Fray, and the race rules are also built as a separate, import-free authority component.
+
+One cargo workspace: `app/` (crate `stampede`, the app shell) and six crates under `crates/`. Fray, signet-play and nostr-release-kit come in as git dependencies pinned by revision; every Fray crate must use the same revision.
+
+Before changing multiplayer or the authority:
+
+- Read the app shell interface and the host migration notes together. The notes say what exists and what is still missing.
+- Peers must run the same protocol version (`PROTO_VERSION` in `crates/race-session/src/proto.rs`). Test with two peers on the same build.
+- `crates/race-authority/wit` is a byte copy of fray-session's contract. Do not edit it by hand.
+- Run the `race-session` migration tests with `--test-threads=2`. They run on real clocks and fail intermittently at full parallelism.
+
+## Docs
+
+- [README.md](https://github.com/decented/stampede/blob/main/README.md): building and running on desktop and Android, Linux packages, and how a release is published.
+- [docs/api/app-shell.md](https://github.com/decented/stampede/blob/main/docs/api/app-shell.md): the app shell (`app/`): window, input, lifecycle, screens, Android glue, headless screenshots.
+- [docs/api/race-core.md](https://github.com/decented/stampede/blob/main/docs/api/race-core.md): the pure race sim: tracks, physics, items, rules, bots.
+- [docs/api/race-session.md](https://github.com/decented/stampede/blob/main/docs/api/race-session.md): multiplayer: lobby, host authority, client prediction, transports, the headless host.
+- [docs/host-migration.md](https://github.com/decented/stampede/blob/main/docs/host-migration.md): progress on Fray's host-migration protocol in Stampede.
+- [qualification/README.md](https://github.com/decented/stampede/blob/main/qualification/README.md): building the authority component from public source alone.
+- [deploy/keep/README.md](https://github.com/decented/stampede/blob/main/deploy/keep/README.md): running a Keep (a host with no player of its own) in Docker.
+
+## Optional
+
+- [docs/api/race-render.md](https://github.com/decented/stampede/blob/main/docs/api/race-render.md): the wgpu 3D renderer.
+- [docs/api/character-render.md](https://github.com/decented/stampede/blob/main/docs/api/character-render.md): rigged glTF characters.
+- [docs/api/race-audio.md](https://github.com/decented/stampede/blob/main/docs/api/race-audio.md): synthesised sound and music.
+- [Canonical repository](https://github.com/decented/stampede)

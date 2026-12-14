@@ -1,16 +1,37 @@
 # Stampede
 
 Laser-eyed ostrich racing: a Mario Kart-style arcade racer, native Rust, no
-game engine. Android (landscape, arm64) and desktop Linux from one codebase.
-App shell API: [docs/api/app-shell.md](docs/api/app-shell.md).
+game engine. Android (arm64) and desktop Linux from one codebase.
+
+Android builds are on the [GitHub releases](https://github.com/decented/stampede/releases)
+page and on Zapstore, and an installed copy offers new versions in-app. On Linux,
+build from source ([Desktop](#desktop)) or make a package
+([Linux packages](#linux-packages-deb-and-appimage)).
+
+## Layout
+
+One cargo workspace. Each crate has an API note in `docs/api/`.
+
+| Path | What it is |
+| --- | --- |
+| `app/` (crate `stampede`) | The app shell: window, GPU surface, input, screens, Android glue, headless screenshots. [docs/api/app-shell.md](docs/api/app-shell.md) |
+| `crates/race-core` | The pure race sim: tracks, physics, items, rules, bots. No IO, clocks or threads. [docs/api/race-core.md](docs/api/race-core.md) |
+| `crates/race-session` | Multiplayer: lobby, host authority, client prediction, transports, and the `stampede-headless` host. [docs/api/race-session.md](docs/api/race-session.md) |
+| `crates/race-authority` | The race rules as an import-free Fray authority component. |
+| `crates/race-render` | The wgpu 3D renderer. [docs/api/race-render.md](docs/api/race-render.md) |
+| `crates/character-render` | Rigged glTF characters, drawn with wgpu. [docs/api/character-render.md](docs/api/character-render.md) |
+| `crates/race-audio` | Synthesised sound and music. [docs/api/race-audio.md](docs/api/race-audio.md) |
+| `deploy/keep/` | A Keep (a host with no player of its own) in Docker. [deploy/keep/README.md](deploy/keep/README.md) |
+| `qualification/` | Builds the authority component from public source alone. [qualification/README.md](qualification/README.md) |
 
 ## Source dependencies
 
 The public libraries Stampede builds on come in as git dependencies pinned by
 revision, so cargo fetches them itself and no sibling checkout is needed to
 build or test: [fray](https://github.com/forgesworn/fray) (`fray-session`,
-`fray-net`, `fray-relays`, `fray-keep`; every fray crate must use the same
-revision, or cargo builds two copies whose types don't match),
+`fray-net`, `fray-relays`, `fray-keep`, and `fray-netlab` for tests; every fray
+crate must use the same revision, or cargo builds two copies whose types don't
+match),
 [signet-play](https://github.com/forgesworn/signet-play) (`decented-signet`,
 the sign-in layer) and
 [nostr-release-kit](https://github.com/forgesworn/nostr-release-kit) (in-app
@@ -19,8 +40,7 @@ else. The authority guest's WIT contract is a byte copy of fray-session's, in
 `crates/race-authority/wit`. Building the APK also compiles
 the kit's Java, so `tools/build-apk.sh` needs a checkout of the kit at the pinned
 revision (`../forgesworn/nostr-release-kit` by default, or set `KIT`), and refuses
-any other revision. Releases are published with `tools/release/publish.sh`, which
-runs the kit's publisher with `tools/release/release.json`.
+any other revision. Publishing a release is covered under [Releases](#releases).
 
 ## Desktop
 
@@ -29,11 +49,30 @@ export CARGO_TARGET_DIR=~/.cache/twangthang-target   # shared with Twang Thang (
 cargo run -p stampede                                 # 1600x720 window, starts on the splash
 cargo run -p stampede -- --screen home                # skip the splash
 STAMPEDE_NO_VSYNC=1 cargo run -p stampede             # if frames stall ~1 s each (X11 Fifo)
+cargo run -p stampede -- --help                       # every option
 cargo test -p stampede
 cargo test -p stampede --lib an_armed_lobby_at_33_ms -- --ignored --test-threads=1   # real-time lobby check, on its own
+cargo test --workspace                                # everything
+cargo test -p race-session --test migration -- --test-threads=2   # see below
 ```
 
+The `race-session` migration suite runs on real clocks. At full parallelism it
+fails intermittently, a different test each time; with `--test-threads=2` it
+passes. Do not run it alongside another build.
+
 Keys: Esc = Back. Mouse: left button = a finger, right button = a second finger.
+Driving: Left/Right or A/D steer, Space jumps, Shift drifts, J fires the laser,
+K uses an item, B looks back, C changes camera, P pauses.
+
+### Phone as a controller (desktop only)
+
+A companion launcher can start the game with `JOYSTICK_PIPE=1` and write
+controller samples to its stdin. Each sample is six bytes: four signed axes
+(-127 to 127; only the first, steering, is used), a button mask (1 jump,
+2 drift, 4 item, 8 laser, 16 look back, 32 camera) and a connection flag (1 =
+connected). Input returns to neutral on disconnect, end of input, or 350 ms
+without a sample. The reader never starts without the variable, and never on
+Android. Keyboard and touch keep working. Source: `app/src/joystick.rs`.
 
 Headless screenshot of any registered screen (no window; needs Vulkan or GL):
 
@@ -116,7 +155,7 @@ key: `adb uninstall org.decented.stampede` first.
 ```sh
 adb install -r ~/.cache/stampede-android/out/stampede.apk
 adb shell am start -n org.decented.stampede/.StampedeActivity
-adb logcat -s stampede:V                      # frame times every 5 s
+adb logcat -s stampede:V release-kit:V        # frame times every 5 s; the updater's log
 adb exec-out screencap -p > shot.png
 adb shell am start -a android.intent.action.VIEW -d "stampede://join#KWTQPM" org.decented.stampede
 ```
@@ -126,15 +165,69 @@ adb shell am start -a android.intent.action.VIEW -d "stampede://join#KWTQPM" org
 (Ported from Twang Thang's platform layer.)
 
 - **Package** `org.decented.stampede`, lib `libstampede.so`, activity
-  `StampedeActivity` (NativeActivity subclass; only `onNewIntent` -> `setIntent`).
-  `singleTask`, `sensorLandscape`, minSdk 24, targetSdk 35. Installs next to Twang Thang.
-- **Join links** `stampede://join#CODE`: read from `getIntent()` over JNI at
+  `StampedeActivity` (a NativeActivity subclass: `onNewIntent` -> `setIntent`,
+  plus the tilt sensor). `singleTask`, minSdk 24, targetSdk 35. Installs next to
+  Twang Thang.
+- **Java** (`app/android/java`): `StampedeActivity`, `TiltInput` (tilt
+  steering) and `RoomService`. The updater's Java is nostr-release-kit's,
+  compiled in by `tools/build-apk.sh`. Every other OS service is a JNI call
+  from Rust (`app/src/platform/android.rs`).
+- **Orientation**: the manifest allows any (`fullUser`). Menus follow the
+  phone's rotation; driving, countdowns and the track designer ask for
+  landscape (`Platform::set_orientation`).
+- **Links**: join links `stampede://join#CODE` and Keep invites
+  `stampede://keep/<host key>/<secret>`. Read from `getIntent()` over JNI at
   start, on resume and every 250 ms, then consumed (`setData(null)`).
 - **System Back** is `Screen::back`; Back on the first screen sends the game to the background.
-- **Immersive fullscreen**, drawing under the camera cutout (left/right edge in
-  landscape); the game reads all four cutout insets over JNI and pads by them.
+- **Immersive fullscreen**, drawing under the camera cutout; the game reads all
+  four cutout insets over JNI and pads by them.
 - **Backgrounded**: the surface is dropped and rebuilt, `Ctx::muted` is set, the
   event loop sleeps, the profile is saved. The wake lock is held only while a screen's
   `keep_awake()` is true.
+- **In an online room** a silent foreground service (`RoomService`) keeps the
+  network up while the game is in the background.
 - Permissions: INTERNET, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE,
-  CHANGE_WIFI_MULTICAST_STATE (Nearby play), VIBRATE, WAKE_LOCK.
+  CHANGE_WIFI_MULTICAST_STATE (Nearby play), VIBRATE, WAKE_LOCK,
+  FOREGROUND_SERVICE and FOREGROUND_SERVICE_DATA_SYNC (`RoomService`),
+  REQUEST_INSTALL_PACKAGES (in-app updates and More games).
+
+## Releases
+
+Only the Android APK is released. A release goes to three places, and each is
+a separate step:
+
+1. **Version.** Bump `version` in `Cargo.toml` and
+   `qualification/guest/Cargo.toml`, then refresh both lock files
+   (`cargo update --workspace --offline` in each). The versionCode is derived
+   from the version: major * 1,000,000 + minor * 1,000 + patch.
+2. **Build.** `tools/build-apk.sh` from a clean checkout of the version
+   commit, with the release keystore in place. Tag that commit `vX.Y.Z`.
+3. **GitHub release** `vX.Y.Z`, with the APK attached.
+4. **Zapstore.** `zsp publish` reads `zapstore.yaml`.
+5. **In-app updates.** Installed copies and other games' More games screens
+   do not read Zapstore or GitHub. They read a signed announcement (Nostr kind
+   30063) from the relays in `tools/release/release.json`. Until it is
+   published, phones keep offering the previous version:
+
+   ```sh
+   tools/release/publish.sh <apk> --version X.Y.Z --notes "..." --dry-run   # checks everything, publishes nothing
+   tools/release/publish.sh <apk> --version X.Y.Z --notes "..."
+   ```
+
+   The publisher refuses an APK whose signing certificate is not the pinned
+   one, a versionCode that does not go up, and any key but the release key
+   (`~/.stampede-release/release-key.hex`, never committed). It needs the kit
+   checkout at the pinned revision (`KIT`) with `npm ci` run once in its
+   `tools/`. At that revision it cannot read the output of `apksigner` from
+   build-tools 36 or later: point `RELEASE_KIT_APKSIGNER` at the `apksigner`
+   in build-tools 35.
+
+Afterwards, query each relay for the new version. A relay that refused the
+event can be sent the same signed event again.
+
+## Developer reference
+
+- [docs/host-migration.md](docs/host-migration.md): what Stampede has of
+  Fray's host-migration protocol, and what is still missing.
+- [docs/api/](docs/api/): one note per crate (see [Layout](#layout)).
+- [llms.txt](llms.txt): a short index of the documents above.
