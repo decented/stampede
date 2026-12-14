@@ -27,7 +27,9 @@ characters = ["race-render/characters", "dep:sha2"]
 # workspaces share CARGO_TARGET_DIR=~/.cache/twangthang-target, and equal
 # feature sets let the compiled wgpu/winit/egui artifacts be reused.
 [dependencies]
-decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "7594a05450e3224aa8fc464a6fd69f36a642d52f" }
+# signet-play is held just before its 0.9.0 (62ad309), from which only friends can send invites:
+# give the played-with list an "Add friend" control (PlayedWithBook::befriend) before moving past this.
+decented-signet = { git = "https://github.com/forgesworn/signet-play", rev = "76e3ce3e299e13248166544cd35a111c64a1313a" }
 race-core = { path = "../crates/race-core" }
 race-render = { path = "../crates/race-render" }
 race-audio = { path = "../crates/race-audio" }
