@@ -490,10 +490,11 @@ impl Silent {
     }
 }
 
-/// Seven phones that connect, say nothing and keep coming back do not keep out
-/// one who is signed in, then or later, and none of them is banned.
+/// Seven phones that connect, say nothing and, half of them, keep coming back
+/// do not keep others out, signed in or not. It is no help to them to show an
+/// approval, which anyone can sign, and they are not banned.
 #[test]
-fn silent_phones_cannot_keep_a_signed_in_player_out() {
+fn silent_phones_cannot_keep_players_out() {
     let net = cfg();
     let link = Link(Arc::new(Mutex::new(host_room(&net, &Identity::ephemeral(), "Guests"))));
     link.0.lock().unwrap().set_nearby_guests(true);
@@ -502,12 +503,13 @@ fn silent_phones_cannot_keep_a_signed_in_player_out() {
     let mut host = HostAuthority::new(Box::new(link.clone()), HostConfig { bots: 0, auto_start: false, ..HostConfig::default() });
     let mut silent: Vec<Silent> = (0..7).map(|i| Silent::new(i % 2 == 0)).collect();
     for s in &mut silent {
+        s.id = approved();
         s.dial(&net, &room);
     }
     let start = Instant::now();
     let mut players: Vec<ClientSession> = Vec::new();
     let mut last_join = start;
-    while host.human_count() < 3 {
+    while host.human_count() < 4 {
         let now = start.elapsed().as_millis() as u64;
         host.update(now);
         for s in &mut silent {
@@ -515,32 +517,90 @@ fn silent_phones_cannot_keep_a_signed_in_player_out() {
         }
         for p in &mut players {
             p.update(now, Input::default());
-            assert!(!p.phase().is_dead(), "{now} ms: a signed-in player was kept out: {:?}", p.phase());
+            assert!(!p.phase().is_dead(), "{now} ms: a player was kept out: {:?}", p.phase());
         }
-        // The room is full at first; then one signed-in player every few seconds.
-        if host.human_count() == players.len() && last_join.elapsed() > Duration::from_secs(5) {
+        // The room is full at first; then a player every few seconds.
+        if host.human_count() == players.len() && last_join.elapsed() > Duration::from_secs(4) {
             last_join = Instant::now();
-            players.push(ClientSession::new(Box::new(join_nearby(&net, &approved(), &room)), "Signed", 0));
+            let id = if players.len() % 2 == 0 { Identity::ephemeral() } else { approved() };
+            players.push(ClientSession::new(Box::new(join_nearby(&net, &id, &room)), "Player", 0));
         }
-        assert!(start.elapsed() < WAIT, "{} of 3 players seated", host.human_count());
+        assert!(start.elapsed() < WAIT, "{} of 4 players seated", host.human_count());
         std::thread::sleep(Duration::from_millis(3));
     }
-    assert!(silent.iter().all(|s| !s.held.is_empty()), "every silent phone was let go");
+    assert!(silent.iter().filter(|s| !s.held.is_empty()).count() >= 5, "silent phones were let go");
     assert!(silent.iter().flat_map(|s| &s.held).all(|h| *h < Duration::from_secs(14)));
     // Not a ban: one of them asks to play, and is seated.
-    let one = silent.pop().unwrap().id;
+    let one = silent.remove(1).id;
     drop(silent);
-    let mut guest = ClientSession::new(Box::new(join_nearby(&net, &one, &room)), "Back", 0);
-    while host.human_count() < 4 {
+    let mut back = ClientSession::new(Box::new(join_nearby(&net, &one, &room)), "Back", 0);
+    while host.human_count() < 5 {
         let now = start.elapsed().as_millis() as u64;
         host.update(now);
-        for p in players.iter_mut().chain([&mut guest]) {
+        for p in players.iter_mut().chain([&mut back]) {
             p.update(now, Input::default());
         }
-        assert!(!guest.phase().is_dead(), "{:?}", guest.phase());
+        assert!(!back.phase().is_dead(), "{:?}", back.phase());
         assert!(start.elapsed() < WAIT, "the phone that was let go never got back in");
         std::thread::sleep(Duration::from_millis(3));
     }
+}
+
+/// Every seat taken: whoever comes next, by the Nearby list or by the code,
+/// reads that the room is full. Not that a code is out of date, nor that the
+/// connection was lost. When someone leaves there is a place again.
+#[test]
+fn a_full_room_says_it_is_full() {
+    use race_session::transport::{LoopClock, LoopbackConfig, LoopbackHub, MuxHostTransport};
+    let net = cfg();
+    let mut quic = host_room(&net, &Identity::ephemeral(), "Guests");
+    quic.set_nearby_guests(true);
+    open(&mut quic);
+    let link = Link(Arc::new(Mutex::new(quic)));
+    let room = listed(&link.0.lock().unwrap());
+    let hub = LoopbackHub::new(LoopClock::real(), 1);
+    let mut own = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Host", 0);
+    let mut host = HostAuthority::new(Box::new(MuxHostTransport::new(hub.host(), Box::new(link.clone()))), HostConfig { bots: 0, auto_start: false, ..HostConfig::default() });
+    let start = Instant::now();
+    let join = || ClientSession::new(Box::new(join_nearby(&net, &Identity::ephemeral(), &room)), "Guest", 0);
+    let mut guests: Vec<ClientSession> = Vec::new();
+    let mut frame = |host: &mut HostAuthority, guests: &mut Vec<ClientSession>| {
+        let now = start.elapsed().as_millis() as u64;
+        host.update(now);
+        own.update(now, Input::default());
+        guests.iter_mut().for_each(|g| g.update(now, Input::default()));
+        assert!(start.elapsed() < WAIT, "{} seated", host.human_count());
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for seated in 1..=8 {
+        if seated > 1 { guests.push(join()); }
+        while host.human_count() < seated { frame(&mut host, &mut guests); }
+    }
+    for _ in 0..50 { frame(&mut host, &mut guests); }
+    guests.push(join());
+    let said = |g: &ClientSession| match g.phase() {
+        race_session::ClientPhase::Failed(why) => Some(why.clone()),
+        phase => { assert!(!phase.is_dead(), "{phase:?}"); None }
+    };
+    let why = loop {
+        frame(&mut host, &mut guests);
+        if let Some(why) = said(&guests[7]) { break why; }
+    };
+    assert!(why.starts_with("Room full."), "{why}");
+    // Two leave: the room takes someone again.
+    guests.drain(5..);
+    while host.human_count() > 6 { frame(&mut host, &mut guests); }
+    let token = link.0.lock().unwrap().handle().unwrap().lan_token();
+    let again = LanRoom { token, ..room.clone() };
+    guests.push(ClientSession::new(Box::new(join_nearby(&net, &Identity::ephemeral(), &again)), "Late", 0));
+    while host.human_count() < 7 {
+        frame(&mut host, &mut guests);
+        assert_eq!(said(&guests[5]), None);
+    }
+    // In a race with a place free the door is shut as before.
+    assert!(host.start_race(start.elapsed().as_millis() as u64));
+    for _ in 0..50 { frame(&mut host, &mut guests); }
+    assert!(!link.0.lock().unwrap().handle().unwrap().is_open());
 }
 
 /// The clock on a silent peer runs in every phase, and is not the game's: here
@@ -560,7 +620,7 @@ fn a_silent_phone_is_let_go_in_every_phase() {
         let hub = LoopbackHub::new(clock, 1);
         let mux = MuxHostTransport::new(hub.host(), Box::new(quic));
         let mut own = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Host", 0);
-        let mut host = HostAuthority::new(Box::new(mux), HostConfig { bots: 3, laps: 1, auto_start: false, ..HostConfig::default() });
+        let mut host = HostAuthority::new(Box::new(mux), HostConfig { bots: 1, laps: 1, auto_start: false, ..HostConfig::default() });
         let (mut now, start) = (0, Instant::now());
         let mut silent = Silent::new(false);
         silent.dial(&net, &room);
@@ -582,7 +642,8 @@ fn a_silent_phone_is_let_go_in_every_phase() {
             assert!(host.start_race(at), "{what}: the race starts");
         }
         while !there(&host) {
-            step(&mut host, &mut silent, 16);
+            // As far as the host catches up in one go: a whole race has to fit in the ten seconds.
+            step(&mut host, &mut silent, if what == "results" { 150 } else { 16 });
             assert!(silent.is_in(), "{what}: let go too early (a slow machine fails here)");
         }
         while silent.is_in() {
@@ -664,4 +725,163 @@ fn a_room_with_a_silent_phone_has_the_same_checkpoint_bytes() {
     // The size and sum this lobby had before guests existed.
     let sum = bytes(&host).iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ *x as u64).wrapping_mul(0x100000001b3));
     assert_eq!((bytes(&host).len(), sum), (235, 0x088f1b902483db92));
+}
+
+// ─── an approval that ends while the room arms a backup ─────────────────────
+
+#[derive(Clone)]
+struct ClientLink(Arc<Mutex<QuicClient>>);
+
+impl ClientTransport for ClientLink {
+    fn poll(&mut self) -> Option<ClientNetEvent> {
+        self.0.lock().unwrap().poll()
+    }
+    fn send_reliable(&mut self, bytes: Vec<u8>) {
+        self.0.lock().unwrap().send_reliable(bytes);
+    }
+    fn send_lossy(&mut self, bytes: Vec<u8>) {
+        self.0.lock().unwrap().send_lossy(bytes);
+    }
+    fn rtt_ms(&self) -> Option<u32> {
+        self.0.lock().unwrap().rtt_ms()
+    }
+    fn close(&mut self) {
+        self.0.lock().unwrap().close();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum During {
+    Asking,
+    Consent,
+    Activating,
+}
+
+/// "Other" is seated signed in, and their approval ends at that stage of the
+/// arming. The attempt ends with the reason, the lobby is free again and Other
+/// plays on as a guest: it never hangs, and nobody is protected on an approval
+/// that has run out.
+fn an_approval_ends(during: During) {
+    use migration::ArmingState;
+    let net = cfg();
+    let host_id = approved();
+    let link = Link(Arc::new(Mutex::new(host_room(&net, &host_id, "Guests"))));
+    link.0.lock().unwrap().set_nearby_guests(true);
+    open(&mut link.0.lock().unwrap());
+    let mut host = HostAuthority::new_headless(Box::new(link.clone()), HostConfig { bots: 1, auto_start: false, ..HostConfig::default() });
+    let start = Instant::now();
+    let ms = || start.elapsed().as_millis() as u64;
+    let backup_id = approved();
+    let until = unix_now() + 12;
+    let other_id = approve(Identity::ephemeral(), until);
+    let mut sessions: Vec<(ClientSession, ClientLink)> = Vec::new();
+    for (id, name) in [(&backup_id, "Backup"), (&other_id, "Other")] {
+        let room = listed(&link.0.lock().unwrap());
+        let client = ClientLink(Arc::new(Mutex::new(join_nearby(&net, id, &room))));
+        sessions.push((ClientSession::new(Box::new(client.clone()), name, 0), client));
+        while host.human_count() < sessions.len() {
+            host.update(ms());
+            sessions.iter_mut().for_each(|(s, _)| s.update(ms(), Input::default()));
+            assert!(start.elapsed() < WAIT, "never seated");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let seat = host.lobby_view().seats.iter().find(|s| s.name == "Backup").unwrap().id;
+    let peer = host.peer_of_seat(seat).unwrap();
+    let code = link.0.lock().unwrap().code().unwrap().to_string();
+    let mut backup = migration::ClientArming::new(&net, &backup_id, &code);
+    let mut arming = migration::HostArming::start(&mut host, &mut link.0.lock().unwrap(), &net, &host_id, peer);
+    assert_eq!(arming.state(), &ArmingState::Asking);
+    let mut reached = false;
+    while !arming.state().is_finished() {
+        let now = ms();
+        host.update(now);
+        arming.poll(&mut host, &mut link.0.lock().unwrap(), now);
+        // Other is seated and confirms nothing.
+        sessions[1].0.update(now, Input::default());
+        let stage = match during {
+            During::Asking => ArmingState::Asking,
+            During::Consent => ArmingState::AwaitingConsent,
+            During::Activating => ArmingState::Activating,
+        };
+        reached |= arming.state() == &stage && unix_now() < until;
+        // The backup stops answering at Consent. It says yes three seconds
+        // before the end, as each later stage has only five.
+        if !(during == During::Consent && reached) {
+            let (session, client) = &mut sessions[0];
+            session.update(now, Input::default());
+            let mut client = client.0.lock().unwrap();
+            backup.poll(session, &mut client, now);
+            let yes_at = if during == During::Asking { until + 1 } else { until - 3 };
+            if backup.consent_requested() && unix_now() >= yes_at {
+                backup.answer(&mut client, true);
+            }
+        }
+        assert!(start.elapsed() < WAIT, "arming hangs in {:?}", arming.state());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(reached, "never got to {during:?} in time (a slow machine fails here): {:?}", arming.state());
+    let reason = "Protecting the room needs everyone signed in: Other is not.".to_string();
+    let want = if during == During::Activating { ArmingState::Unprotected { reason } } else { ArmingState::Refused { reason } };
+    assert_eq!(arming.state(), &want);
+    assert!(unix_now() >= until);
+    for _ in 0..50 {
+        host.update(ms());
+        sessions.iter_mut().for_each(|(s, _)| s.update(ms(), Input::default()));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!host.migration_frozen());
+    assert_eq!(host.human_count(), 2);
+    let other = host.lobby_view().seats.iter().find(|s| s.name == "Other").unwrap().id;
+    assert_eq!(host.guest_seats(), [other]);
+    assert!(!sessions[1].0.phase().is_dead());
+}
+
+#[test]
+fn an_approval_that_ends_while_the_backup_is_asked_ends_the_arming() {
+    an_approval_ends(During::Asking);
+}
+
+#[test]
+fn an_approval_that_ends_while_the_backup_prepares_ends_the_arming() {
+    an_approval_ends(During::Consent);
+}
+
+#[test]
+fn an_approval_that_ends_while_everyone_confirms_ends_the_arming() {
+    an_approval_ends(During::Activating);
+}
+
+// ─── names ──────────────────────────────────────────────────────────────────
+
+/// A transport that plays back what a host said.
+struct Canned(std::collections::VecDeque<ClientNetEvent>);
+
+impl ClientTransport for Canned {
+    fn poll(&mut self) -> Option<ClientNetEvent> {
+        self.0.pop_front()
+    }
+    fn send_reliable(&mut self, _: Vec<u8>) {}
+    fn send_lossy(&mut self, _: Vec<u8>) {}
+    fn rtt_ms(&self) -> Option<u32> {
+        None
+    }
+    fn close(&mut self) {}
+}
+
+#[test]
+fn a_name_in_the_results_cannot_look_verified() {
+    use race_session::{ResultRow, ResultsView};
+    let row = ResultRow { racer: 0, name: "Ada \u{2713}".into(), character: 0, place: 1, bot: false, time: None, best_lap: None, coins: 0, points: 0 };
+    let results = ToClient::Results(ResultsView { track: race_core::TrackId::Dune, laps: 1, rows: vec![row] });
+    let said = [
+        ClientNetEvent::Connected { host: None },
+        ClientNetEvent::Reliable(encode(&ToClient::Welcome { proto: PROTO_VERSION, seat: 0 })),
+        ClientNetEvent::Reliable(encode(&results)),
+    ];
+    let mut me = ClientSession::new(Box::new(Canned(said.into())), "Me", 0);
+    for t in 0..10 {
+        me.update(t * 16, Input::default());
+    }
+    assert_eq!(me.results().unwrap().rows[0].name, "Ada");
 }

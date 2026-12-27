@@ -86,12 +86,16 @@ nearby stays as a guest and any other is disconnected.
 
 A connection holds one of the room's places even before it has a seat, so a
 room made by `host_room` or `host_virtual_room` lets go of peers that never say
-`Hello` (`waiting::Waiting`): after ten seconds, or after two when the room is
-full, guests first and one at a time. It is a disconnect, not a ban. For a
-minute after that the last free place is kept for people with an approval, so
-a phone that keeps reconnecting cannot hold it; anyone else gets "lobby full".
+`Hello` (`waiting::Waiting`): after ten seconds, or after one and a half when
+fewer than two places are free, the oldest first and only as many as needed.
+An approval makes no difference, as anyone can sign their own. It is a
+disconnect, not a ban, but for half a minute that key may not take the last
+free place. Someone who keeps connecting under new keys can still be in the way
+for a moment each time.
 The clock is real time, runs in every phase and in the background, leaves out
-time the host was asleep, and is in no checkpoint. A listener pinned to an armed
+time the host was asleep, and is in no checkpoint. A phone's room in which
+every place is taken answers "Room full." until one is free, also after the
+lobby or the race has closed it. A listener pinned to an armed
 session has no such clock: its players are known and say no `Hello`. A door
 where people wait for a person's answer uses the same `Waiting` with a longer
 `Patience`.
