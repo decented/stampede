@@ -303,16 +303,17 @@ valid approval: Host online, joining by code or link, invites, and Keeps.
   is true ends as before (an online room, a join by code or invite, a protected
   room). A game on the same Wi-Fi goes on, with the player as a guest.
 - A player who sent an approval and is turned away with `SIGN_IN_TO_JOIN` is
-  told to check the date and time on both phones, not to sign in.
+  told to check the date and time on both phones, not to sign in. One who was
+  already seated is told that the approval ended.
 
 **On the same Wi-Fi anyone can join a room.** There is no Accept step: a phone
 on the network that sees the room in Nearby can join it, signed in or not, and
 this is also true of the Wi-Fi side of an online room. Others see a guest's
 typed name, their ostrich and the words "not signed in" under the name. A host
 that showed this phone no approval is labelled whatever its seat list says
-(`OnlineSession::host_unmarked` adds a "Host" line when no seat carries the
-mark). No persona and no approval is sent. The game's own random network key for that
-phone is, as for every player. The name proves nothing about who it is.
+(`OnlineSession::host_unmarked` adds a "Host" line when the list names no host,
+several, or this phone's own player). No persona and no approval is sent. The
+game's own random network key for that phone is, as for every player. The name proves nothing about who it is.
 "Protect this room" needs everyone signed in and says so.
 
 `QuicHost` checks peer admission and expiry; `QuicClient` checks its host

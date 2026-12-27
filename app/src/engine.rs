@@ -375,7 +375,7 @@ impl Engine {
         });
         if ends == Some(true) {
             self.svc.online.leave();
-            self.svc.toast = Some(Toast { text: "Online approval ended. Ask My Signet again.".into(), left: crate::ui::screens::TOAST_SECS });
+            self.svc.toast = Some(Toast { text: crate::online::APPROVAL_ENDED.into(), left: crate::ui::screens::TOAST_SECS });
         }
     }
 

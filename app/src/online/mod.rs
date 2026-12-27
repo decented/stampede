@@ -779,11 +779,13 @@ impl OnlineSession {
         if seat.bot {
             return false;
         }
-        if !self.nearby && !seat.host && self.me().my_seat() == Some(seat.id) {
+        // Never the host's own seat, whatever a host marks it as.
+        let joiner = !self.is_host() && self.me().my_seat() == Some(seat.id);
+        if !self.nearby && joiner {
             // This phone went online with its approval: no host's word changes that.
             return false;
         }
-        self.me().not_signed_in(seat.id) || (seat.host && self.host_unproven())
+        self.me().not_signed_in(seat.id) || (seat.host && !joiner && self.host_unproven())
     }
 
     /// This phone's player is in someone else's nearby room as a guest.
@@ -791,10 +793,15 @@ impl OnlineSession {
         !self.is_host() && self.me().my_lobby_seat().is_some_and(|seat| self.not_signed_in(seat))
     }
 
-    /// The host showed this phone no approval, and none of the seats it lists
-    /// says so. Which seat is the host's, or that it has one, is only its word.
+    /// The host showed this phone no approval, and its seat list does not say
+    /// so in one clear place: it lists no host, several, or this phone's own
+    /// player. Which seat is the host's, or that it has one, is only its word.
     pub fn host_unmarked(&self) -> bool {
-        self.host_unproven() && !self.me().lobby().is_some_and(|l| l.seats.iter().any(|seat| seat.host && self.not_signed_in(seat)))
+        self.host_unproven()
+            && !self.me().lobby().is_some_and(|l| {
+                let mut hosts = l.seats.iter().filter(|seat| seat.host);
+                hosts.next().is_some_and(|seat| self.me().my_seat() != Some(seat.id) && self.not_signed_in(seat)) && hosts.next().is_none()
+            })
     }
 
     /// Connected to a host who showed no valid approval (only a nearby one can be).
@@ -873,7 +880,10 @@ impl OnlineSession {
             // A Keep removes a player when their invite is revoked; say so plainly.
             ClientPhase::Closed(why) if self.keep_join && why == "kicked" => KEEP_REMOVED_TEXT.into(),
             // Signed in, and turned away all the same: signing in is no answer.
-            ClientPhase::Disconnected(why) if why == race_session::SIGN_IN_TO_JOIN && self.sent_approval() => HOST_COULD_NOT_CHECK.into(),
+            // Once seated, the host had checked the approval: it has ended since.
+            ClientPhase::Disconnected(why) if why == race_session::SIGN_IN_TO_JOIN && self.sent_approval() => {
+                if self.me().my_seat().is_some() { APPROVAL_ENDED } else { HOST_COULD_NOT_CHECK }.into()
+            }
             phase => dead_text(phase)?,
         };
         // A client the switch left out was told why before its link closed.
@@ -1017,6 +1027,9 @@ pub const KEEP_REMOVED_TEXT: &str = "You were removed from this Keep.";
 /// What a signed-in player is told when the host turned them away because it
 /// could not check their approval. A wrong clock on either phone is the likely cause.
 pub const HOST_COULD_NOT_CHECK: &str = "The host couldn't check your My Signet sign-in. Check both phones have the right date and time.";
+
+/// What a player is told when their approval ends and the game cannot go on.
+pub const APPROVAL_ENDED: &str = "Online approval ended. Ask My Signet again.";
 
 /// Why a room with `name` in it, not signed in, can't be protected.
 pub fn needs_sign_in(name: &str) -> String {

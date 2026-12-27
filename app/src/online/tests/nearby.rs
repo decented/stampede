@@ -556,30 +556,61 @@ fn a_host_in_the_background_still_lets_a_silent_phone_go() {
     assert!(host.has_session());
 }
 
+/// Tells everyone that nobody is a guest. With `Some(real)`, also that the
+/// host is not the one hosting: only the seats that `real` picks are marked so.
+struct Hushed(Arc<Mutex<QuicHost>>, Option<fn(&race_session::SeatView) -> bool>);
+
+impl HostTransport for Hushed {
+    fn poll(&mut self) -> Option<race_session::HostNetEvent> {
+        self.0.lock().unwrap().poll()
+    }
+    fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        use race_session::proto::{decode, encode, ToClient};
+        let bytes = match (self.1, decode::<ToClient>(&bytes)) {
+            (Some(host), Some(ToClient::Lobby(mut l))) => {
+                for seat in &mut l.seats {
+                    seat.host = host(seat);
+                }
+                encode(&ToClient::Lobby(l))
+            }
+            _ => bytes,
+        };
+        self.0.lock().unwrap().send_reliable(peer, bytes)
+    }
+    fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        self.0.lock().unwrap().send_lossy(peer, bytes)
+    }
+    fn kick(&mut self, peer: PeerKey) {
+        self.0.lock().unwrap().kick(peer)
+    }
+    fn set_open(&mut self, open: bool) {
+        self.0.lock().unwrap().set_open(open)
+    }
+    fn set_open_keeping_token(&mut self, open: bool) {
+        self.0.lock().unwrap().set_open_keeping_token(open)
+    }
+    fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
+        self.0.lock().unwrap().rtt_ms(peer)
+    }
+    fn guest(&self, _: PeerKey) -> bool {
+        false
+    }
+    fn shutdown(&mut self) {
+        self.0.lock().unwrap().shutdown()
+    }
+}
+
 /// A host that shows this phone no approval, marks nobody and lists no seat of
 /// its own is still labelled: by this phone's check, not the host's word.
 #[test]
 fn an_unproven_host_without_a_seat_is_labelled_not_signed_in() {
-    /// Tells everyone that nobody is a guest.
-    struct Hushed(Arc<Mutex<QuicHost>>);
-    impl HostTransport for Hushed {
-        fn poll(&mut self) -> Option<race_session::HostNetEvent> { self.0.lock().unwrap().poll() }
-        fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) { self.0.lock().unwrap().send_reliable(peer, bytes) }
-        fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) { self.0.lock().unwrap().send_lossy(peer, bytes) }
-        fn kick(&mut self, peer: PeerKey) { self.0.lock().unwrap().kick(peer) }
-        fn set_open(&mut self, open: bool) { self.0.lock().unwrap().set_open(open) }
-        fn set_open_keeping_token(&mut self, open: bool) { self.0.lock().unwrap().set_open_keeping_token(open) }
-        fn rtt_ms(&self, peer: PeerKey) -> Option<u32> { self.0.lock().unwrap().rtt_ms(peer) }
-        fn guest(&self, _: PeerKey) -> bool { false }
-        fn shutdown(&mut self) { self.0.lock().unwrap().shutdown() }
-    }
     let net = lan_cfg();
     for proven in [false, true] {
         let id = if proven { approved() } else { Identity::ephemeral() };
         let mut quic = race_session::host_room(&net, &id, "Alice's race");
         quic.set_nearby_guests(true);
         let link = Arc::new(Mutex::new(quic));
-        let mut host = HostAuthority::new_headless(Box::new(Hushed(link.clone())), HostConfig { bots: 1, auto_start: false, ..HostConfig::default() });
+        let mut host = HostAuthority::new_headless(Box::new(Hushed(link.clone(), None)), HostConfig { bots: 1, auto_start: false, ..HostConfig::default() });
         let (clock, t) = (LoopClock::real(), Instant::now());
         while !link.lock().unwrap().is_ready() {
             host.update(clock.now_ms());
@@ -626,6 +657,91 @@ fn an_unproven_host_without_a_seat_is_labelled_not_signed_in() {
             }
         }
     }
+}
+
+/// A host with no approval that marks the joiner's own seat, or everyone's, as
+/// the host's: the joiner is not called a guest, and the host still is labelled.
+#[test]
+fn an_unproven_host_cannot_pass_its_label_to_another_player() {
+    let net = lan_cfg();
+    let lies: [fn(&race_session::SeatView) -> bool; 2] = [|s| s.name == "Persona", |_| true];
+    for (lie, marks) in lies.into_iter().zip([1, 2]) {
+        let mut quic = race_session::host_room(&net, &Identity::ephemeral(), "Alice's race");
+        quic.set_nearby_guests(true);
+        let link = Arc::new(Mutex::new(quic));
+        let cfg = HostConfig { auto_start: false, ..HostConfig::default() };
+        let (mut host, mut alice) = race_session::host_with_local_player(Some(Box::new(Hushed(link.clone(), Some(lie)))), cfg, "Alice", 0);
+        let clock = LoopClock::real();
+        opened(&mut host, &link, &clock);
+        let room = {
+            let quic = link.lock().unwrap();
+            let h = quic.handle().unwrap();
+            LanRoom { name: "Alice's race".into(), code: h.code().into(), player_count: 1, max_players: 8, addr: std::net::SocketAddr::from(([127, 0, 0, 1], h.local_addr().unwrap().port())), token: h.lan_token() }
+        };
+        let mut p = Own::signed_in("Typed", "Persona", Box::new(Root));
+        p.run(2);
+        let s = OnlineSession::join_nearby(&p.dir(), &room, "Persona", 1).unwrap();
+        p.phone.engine.apply(Transition::Push(Box::new(JoinScreen::connecting(s, &room.name))));
+        let (t, mut after) = (Instant::now(), 0);
+        while after < 90 {
+            host.update(clock.now_ms());
+            alice.update(clock.now_ms(), Input::default());
+            p.frame();
+            let both = p.phone.top() == "lobby" && p.phone.slot().with(|s| s.me().lobby().is_some_and(|l| l.seats.iter().filter(|s| !s.bot).count() == 2)) == Some(true);
+            after += usize::from(both);
+            assert!(t.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "never seated");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let told = p.phone.slot().with(|s| s.me().my_lobby_seat().unwrap().host);
+        assert_eq!(told, Some(true), "the host's lie arrived");
+        assert_eq!(marked(&mut p), marks);
+        assert_eq!(p.phone.slot().with(|s| (s.host_unmarked(), s.seated_as_guest())), Some((true, false)));
+        assert!(p.phone.engine.svc.toast.as_ref().is_none_or(|t| t.text != crate::ui::screens::lobby::SEATED_AS_GUEST));
+    }
+}
+
+/// Let `host` run until its room is open.
+fn opened(host: &mut HostAuthority, link: &Mutex<QuicHost>, clock: &LoopClock) {
+    let t = Instant::now();
+    while !link.lock().unwrap().is_ready() {
+        host.update(clock.now_ms());
+        assert!(t.elapsed() < Duration::from_secs(10 * WAIT_SLACK));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Seated online, then let go because the approval ended: that is what the
+/// player reads, not that the host could not check it.
+#[test]
+fn a_seated_player_whose_approval_ends_is_told_so() {
+    let cfg = lan_cfg();
+    let hub = decented_net::relay::FakeRelayHub::new();
+    let quic = QuicHost::new(decented_net::host_with_relay(&cfg, &approved(), RoomInfo { name: "Online".into(), max_players: 8 }, Some(Box::new(hub.client()))));
+    let link = Arc::new(Mutex::new(quic));
+    let mut host = HostAuthority::new_headless(Box::new(Hushed(link.clone(), None)), HostConfig { auto_start: false, ..HostConfig::default() });
+    let clock = LoopClock::real();
+    opened(&mut host, &link, &clock);
+    let code = link.lock().unwrap().code().unwrap().to_string();
+    let id = approved();
+    let mut p = Own::signed_in("Joiner", "Persona", Box::new(Root));
+    p.run(2);
+    let quic = QuicClient::new(decented_net::join_with_relay(&cfg, &id, &code, Box::new(hub.client())));
+    let s = OnlineSession::network_client(cfg.clone(), id, quic, &code, None, "Joiner", 0);
+    p.phone.engine.apply(Transition::Push(Box::new(JoinScreen::connecting(s, "Online"))));
+    let (t, mut let_go) = (Instant::now(), false);
+    while !p.shows(APPROVAL_ENDED) {
+        host.update(clock.now_ms());
+        p.frame();
+        let seat = p.phone.slot().with(|s| s.me().my_lobby_seat().map(|s| s.id)).flatten();
+        if let (false, Some(peer)) = (let_go, seat.and_then(|id| host.peer_of_seat(id))) {
+            // As the host does when an approval runs out (`QuicHost::poll`).
+            link.lock().unwrap().handle().unwrap().disconnect_with_reason(decented_net::PeerId(peer), race_session::SIGN_IN_TO_JOIN);
+            let_go = true;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "let go: {let_go}; {:?}", p.seen().iter().map(|(t, _)| t).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(let_go);
 }
 
 /// Leaving a room ends on a screen with something on it, however the room was
