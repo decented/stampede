@@ -96,8 +96,8 @@ impl LobbyScreen {
 
     /// Designer / build lobby: open a real room on this checked track.
     pub fn invite_custom(ctx: &mut Ctx, track: &CustomTrack) -> Transition {
-        if let Some(gate) = super::account::gate(ctx) { return gate; }
-        match OnlineSession::host_custom(ctx.data_dir, &ctx.profile.name, ctx.profile.character, track) {
+        if let Some(gate) = super::account::gate_track(ctx, track) { return gate; }
+        match OnlineSession::host_custom(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, track) {
             Ok(s) => { ctx.online.put(s); Transition::Push(Box::new(Self::new())) }
             Err(e) => { ctx.say(e); Transition::None }
         }
@@ -246,8 +246,15 @@ pub fn character_chip(p: &Painter, c: egui::Pos2, r: f32, character: u8) {
     widgets::chip(p, c, r, from_f3(Character::get(character.min(7)).body));
 }
 
-/// One seat: chip, name, ostrich, and the seat's badges.
-pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8>, e: f32) {
+/// Under the name of someone playing without My Signet. A plain fact: the name
+/// is only what they typed.
+pub const NOT_SIGNED_IN: &str = "not signed in";
+/// The room's status for a host who is not signed in.
+pub const NEARBY_SIGNED_OUT: &str = "Nearby only. Sign in to play online.";
+
+/// One seat: chip, name, ostrich (or that its player is not signed in), and
+/// the seat's badges.
+pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8>, guest: bool, e: f32) {
     let mut p = p.clone();
     p.set_opacity(e.clamp(0.0, 1.0));
     widgets::well(&p, rect, 12.0);
@@ -266,7 +273,9 @@ pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8
     let name_w = (right - tx - 34.0).max(40.0);
     let size = art::fit_size(&p, &s.name, theme::ui_bold, 13.5, name_w);
     p.text(pos2(tx, rect.center().y - 8.0), Align2::LEFT_CENTER, &s.name, theme::ui_bold(size), theme::TEXT);
-    p.text(pos2(tx, rect.center().y + 8.5), Align2::LEFT_CENTER, ch.name, theme::ui_medium(10.5), theme::TEXT_DIM);
+    let under = if guest { NOT_SIGNED_IN } else { ch.name };
+    let size = art::fit_size(&p, under, theme::ui_medium, 10.5, name_w);
+    p.text(pos2(tx, rect.center().y + 8.5), Align2::LEFT_CENTER, under, theme::ui_medium(size), theme::TEXT_DIM);
     // badges, right to left
     let mut x = right;
     if s.bot {
@@ -291,6 +300,9 @@ fn status_lines(s: &OnlineSession) -> String {
     }
     if !st.ready {
         return "Opening the room...".into();
+    }
+    if s.signed_out_host() {
+        return NEARBY_SIGNED_OUT.into();
     }
     let lan = match st.lan {
         Some(a) if a.ip().is_unspecified() => "Nearby: on".to_string(),
@@ -360,6 +372,8 @@ struct Snap {
     online_code: bool,
     /// The room is on this Wi-Fi only: no code to share.
     nearby_only: bool,
+    /// The seats of players who are not signed in.
+    guests: Vec<u8>,
     /// The My Signet link, in a room on a Keep (the key its join proved).
     keep_link: Option<String>,
 }
@@ -380,6 +394,12 @@ impl Screen for LobbyScreen {
         true
     }
 
+    /// The room itself was opened (and checked) before this screen, unless
+    /// this screen is to open one.
+    fn needs_online(&self) -> bool {
+        self.open_host
+    }
+
     fn on_background(&mut self, _ctx: &mut Ctx) {
         feedback::on_background();
     }
@@ -396,7 +416,7 @@ impl Screen for LobbyScreen {
         }
         if self.open_host && !ctx.online.is_some() && ctx.opts.shot.is_none() {
             self.open_host = false;
-            match OnlineSession::host(ctx.data_dir, &ctx.profile.name, ctx.profile.character, dev_host_config()) {
+            match OnlineSession::host(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, dev_host_config()) {
                 Ok(s) => ctx.online.put(s),
                 Err(e) => ctx.say(e),
             }
@@ -510,6 +530,7 @@ impl Screen for LobbyScreen {
             host_name: s.me().lobby().and_then(|l| l.seats.iter().find(|x| x.host)).map_or_else(|| "The host".to_string(), |h| h.name.clone()),
             online_code: s.has_online_code(),
             nearby_only: s.nearby_only(),
+            guests: s.me().lobby().map(|l| l.seats.iter().filter(|x| s.not_signed_in(x)).map(|x| x.id).collect()).unwrap_or_default(),
             keep_link: self.sample_keep.or_else(|| s.keep_key()).and_then(|key| crate::keeps::keep_invite_link(&key)),
         }) else {
             // No session yet (a room being opened on the first frame): just the page.
@@ -518,7 +539,7 @@ impl Screen for LobbyScreen {
             });
             return Transition::None;
         };
-        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, keep_link } = snap;
+        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, keep_link } = snap;
         let (mig, can_protect) = self.migration_at(&mig, is_host, lobby.is_some(), decented_signet::sharing::now_ms());
         if !can_protect {
             self.protect_sheet = false;
@@ -563,7 +584,7 @@ impl Screen for LobbyScreen {
                 let (col, row) = (i / 4, i % 4);
                 let r = Rect::from_min_size(pos2(grid.left() + col as f32 * (cw + S2), grid.top() + row as f32 * (ch + S2)), vec2(cw, ch));
                 let e = widgets::enter(t, 1 + i / 2);
-                widgets::staged(ui, e, vec2(0.0, 24.0), |ui, off| seat_cell(ui.painter(), r.translate(off), seats.get(i).copied(), my_seat, e));
+                widgets::staged(ui, e, vec2(0.0, 24.0), |ui, off| seat_cell(ui.painter(), r.translate(off), seats.get(i).copied(), my_seat, seats.get(i).is_some_and(|s| guests.contains(&s.id)), e));
             }
 
             // ── the action bar ──
@@ -758,7 +779,10 @@ impl Screen for LobbyScreen {
                 }
                 Act::Protect => {
                     feedback::tap(ctx);
-                    if online_code {
+                    let guest = lobby.as_ref().and_then(|l| l.seats.iter().find(|s| guests.contains(&s.id)));
+                    if let Some(guest) = guest {
+                        ctx.say(online::needs_sign_in(&guest.name));
+                    } else if online_code {
                         self.protect_sheet = true;
                     } else {
                         self.protect = Some(0.0);

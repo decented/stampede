@@ -235,6 +235,8 @@ pub struct ClientSession {
     host: Option<HostIdentity>,
     my_seat: Option<u8>,
     lobby: Option<LobbyView>,
+    /// Seats the host says are not signed in (see `ToClient::NotSignedIn`).
+    not_signed_in: Vec<u8>,
     results: Option<ResultsView>,
     rematch_ends: Option<u64>,
     clock: ClockSync,
@@ -281,7 +283,7 @@ fn input_tick_ms(t: i64) -> i64 {
 impl ClientSession {
     fn migration_clone(&self,transport:Box<dyn ClientTransport>)->Self {
         Self {
-            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,phase:self.phase.clone(),host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
+            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,phase:self.phase.clone(),host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),not_signed_in:self.not_signed_in.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
             view:self.view.as_ref().map(|v|RaceView{world:v.world.clone(),you:v.you,hud:v.hud.clone(),standings:v.standings.clone(),events:v.events.clone(),correction:v.correction,over:v.over}),
         }
     }
@@ -348,6 +350,7 @@ impl ClientSession {
             host: None,
             my_seat: None,
             lobby: None,
+            not_signed_in: Vec::new(),
             results: None,
             rematch_ends: None,
             clock: ClockSync::default(),
@@ -401,6 +404,11 @@ impl ClientSession {
 
     pub fn lobby(&self) -> Option<&LobbyView> {
         self.lobby.as_ref()
+    }
+
+    /// Whether the host says this seat's player is not signed in.
+    pub fn not_signed_in(&self, seat: u8) -> bool {
+        self.not_signed_in.contains(&seat)
     }
 
     /// The current lobby's checked custom track, ready to save in My Tracks.
@@ -818,6 +826,7 @@ impl ClientSession {
                     self.clock.on_pong(id, client_t, host_t, now);
                 }
             }
+            ToClient::NotSignedIn { seats } => self.not_signed_in = seats,
             ToClient::Closed(why) => {
                 self.phase = if why == "host left" { ClientPhase::HostLeft } else { ClientPhase::Closed(why) };
             }

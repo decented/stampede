@@ -26,6 +26,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Signed out, and on the same Wi-Fi.
+mod nearby;
+
 const SIZE: (u32, u32) = (1280, 720);
 const PPP: f32 = 720.0 / 412.0;
 const STEP_MS: u64 = 16;
@@ -2953,7 +2956,7 @@ fn protect_sheet_up(p: &Phone) -> bool {
     p.engine.egui.memory(|m| m.areas().visible_last_frame(&layer))
 }
 
-/// The room Host a game opens has an online code, and only a room on one
+/// The room Host online opens has an online code, and only a room on one
 /// Wi-Fi can have a backup. Protect asks first; Not now changes nothing;
 /// Protect reopens the room nearby-only (its bots and laps kept, the room
 /// code, Copy and Share replaced by how to join) and opens the picker. A

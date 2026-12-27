@@ -186,7 +186,7 @@ pub const LEVELS: [(&str, BotLevel); 3] = [("Easy", BotLevel::Easy), ("Normal", 
 pub fn seat_player(cfg: &mut RaceConfig, profile: &Profile) {
     let me = profile.character.min(7);
     if let Some(first) = cfg.racers.first_mut() {
-        first.name = profile.name.clone();
+        first.name = profile.shown_name().to_string();
         first.character = me;
     }
     let mut others = (0..8u8).filter(|&c| c != me);
@@ -289,7 +289,7 @@ pub fn next_arena(id: TrackId) -> TrackId {
 pub fn challenge_launch(profile: &Profile, id: ChallengeId) -> RaceLaunch {
     let mut config = RaceConfig::challenge(id, profile.character.min(7), fresh_seed());
     if let Some(first) = config.racers.first_mut() {
-        first.name = profile.name.clone();
+        first.name = profile.shown_name().to_string();
     }
     RaceLaunch { config, kind: RaceKind::Challenge(id), local_seat: 0 }
 }

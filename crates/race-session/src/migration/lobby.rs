@@ -147,7 +147,7 @@ pub(super) fn unhex32(text: &str) -> Option<[u8; 32]> {
 
 /// A private-network address: v0.1 arming is LAN-only, so the host never
 /// dials a standby listener anywhere else.
-pub(super) fn is_lan_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_lan_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
         IpAddr::V6(v6) => {
@@ -194,10 +194,26 @@ fn arming_refusal(host: &HostAuthority, network: &QuicHost, selected: PeerKey) -
             h.name
         ));
     }
+    if let Some(name) = guest_name(host, network) {
+        return Some(needs_sign_in(&name));
+    }
     if !remote.iter().any(|h| h.peer == selected) {
         return Some("The chosen backup is not a player in this room.".into());
     }
     None
+}
+
+/// Someone seated here, the host included, without a My Signet approval. The
+/// marks are read from the room's own transport, which the caller holds.
+fn guest_name(host: &HostAuthority, network: &QuicHost) -> Option<String> {
+    host.humans
+        .iter()
+        .find(|h| if h.host { host.own_guest() } else { network.is_guest(h.peer) })
+        .map(|h| h.name.clone())
+}
+
+fn needs_sign_in(name: &str) -> String {
+    format!("Protecting the room needs everyone signed in: {name} is not.")
 }
 
 fn seated_name(host: &HostAuthority, peer: PeerKey) -> Option<String> {
@@ -587,7 +603,7 @@ impl HostArming {
                     )));
                 }
                 let read = self.read_frozen(host, network)?;
-                self.check_left(host, &read.left, false)?;
+                self.check_left(host, network, &read.left, false)?;
                 for (peer, message) in read.messages {
                     if peer != self.selected {
                         log::warn!("[arming] {message:?} from unselected peer {peer} ignored");
@@ -621,13 +637,13 @@ impl HostArming {
                     )));
                 }
                 let read = self.read_frozen(host, network)?;
-                self.check_left(host, &read.left, false)?;
+                self.check_left(host, network, &read.left, false)?;
                 self.ignored += read.messages.len() as u64;
                 self.poll_pair_link(host, network, now_ms)
             }
             HostStage::Activating(_) => {
                 let read = self.read_frozen(host, network)?;
-                self.check_left(host, &read.left, true)?;
+                self.check_left(host, network, &read.left, true)?;
                 let HostStage::Activating(act) = &mut self.stage else {
                     unreachable!()
                 };
@@ -773,10 +789,12 @@ impl HostArming {
     }
 
     /// A roster player leaving ends the attempt: the frozen roster no longer
-    /// matches the room.
+    /// matches the room. So does one whose approval ends, who plays on here as
+    /// a guest: an armed room has none.
     fn check_left(
         &self,
         host: &HostAuthority,
+        network: &QuicHost,
         left: &[PeerKey],
         activating: bool,
     ) -> Result<(), Fail> {
@@ -789,6 +807,14 @@ impl HostArming {
                     Fail::Refused(reason)
                 });
             }
+        }
+        if let Some(name) = guest_name(host, network) {
+            let reason = needs_sign_in(&name);
+            return Err(if activating {
+                Fail::Unprotected(reason)
+            } else {
+                Fail::Refused(reason)
+            });
         }
         Ok(())
     }

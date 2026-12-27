@@ -68,6 +68,9 @@ impl HostTransport for Shared {
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
         self.0.lock().unwrap().rtt_ms(peer)
     }
+    fn guest(&self, peer: PeerKey) -> bool {
+        self.0.lock().unwrap().guest(peer)
+    }
     fn shutdown(&mut self) {
         self.0.lock().unwrap().shutdown();
     }

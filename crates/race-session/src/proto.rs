@@ -123,6 +123,18 @@ pub enum ToClient {
     /// time or points (appended last: variant index 11; older clients drop it
     /// and see an unplaced racer last).
     Left { racer: u8, finished: bool },
+    /// The seats of people who are not signed in, sent whenever that changes
+    /// and with every roster while there are any (appended last: variant index
+    /// 12). Older clients drop it and show those seats with no note. It says
+    /// how to label a seat and nothing more: it is the host's word.
+    NotSignedIn {
+        #[serde(deserialize_with = "bounded_seats")]
+        seats: Vec<u8>,
+    },
+}
+
+fn bounded_seats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    fray_session::checkpoint::bounded_vec::<_, u8, MAX_SEATS>(d)
 }
 
 /// The pair a `stampede://keep/<host key>/<secret>` invite link carries: the

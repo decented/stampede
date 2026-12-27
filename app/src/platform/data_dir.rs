@@ -234,8 +234,12 @@ pub fn player_kit() -> race_render::Kit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
-    /// Display name, 12 characters max.
+    /// The name the player typed, 12 characters max.
     pub name: String,
+    /// The My Signet persona's name, while online play is approved. Kept apart
+    /// from [`Profile::name`], which it never replaces, and never saved here.
+    #[serde(skip)]
+    pub persona: Option<String>,
     pub music_volume: f32,
     pub effects_volume: f32,
     pub haptics: bool,
@@ -295,6 +299,7 @@ impl Default for Profile {
     fn default() -> Self {
         Profile {
             name: "Player".into(),
+            persona: None,
             music_volume: 0.6,
             effects_volume: 0.9,
             haptics: false, // off by default
@@ -485,6 +490,12 @@ impl Profile {
             }
         }
         self
+    }
+
+    /// The name other racers see: the persona's while online play is approved,
+    /// else the one typed here.
+    pub fn shown_name(&self) -> &str {
+        self.persona.as_deref().unwrap_or(&self.name)
     }
 
     /// What an emptied name field becomes.

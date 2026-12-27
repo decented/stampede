@@ -10,6 +10,11 @@
 //! let mut browser = race_session::net::browse_nearby(&net);            // browser.poll() -> Vec<LanRoom>
 //! let client = race_session::net::join_nearby(&net, &id, &room);
 //! ```
+//!
+//! Playing online needs a My Signet approval on both sides; playing nearby
+//! does not. Who counts as nearby is never the joiner's word: the host goes by
+//! the admission token the joiner proved (or by being a virtual host itself),
+//! the joiner by how it dialled. See [`QuicHost::set_nearby_guests`].
 
 use std::path::Path;
 
@@ -46,15 +51,47 @@ pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
     QuicHost::new(decented_net::host(cfg, id, room))
 }
 
+/// Host a room over virtual links (Bluetooth), with no socket of its own. The
+/// listener is known to be virtual because it was made here, so everyone who
+/// reaches it is nearby. As for any room, guests are let in only after
+/// [`QuicHost::set_nearby_guests`].
+pub fn host_virtual_room(cfg: &NetConfig, id: &Identity, room_name: &str, links: decented_net::VirtualLinkReceiver) -> QuicHost {
+    let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: crate::proto::MAX_SEATS as u8 };
+    QuicHost { virtual_host: true, ..QuicHost::new(decented_net::host_virtual(cfg, id, room, links)) }
+}
+
 /// Join by room code (online, through the relays).
 pub fn join_code(cfg: &NetConfig, id: &Identity, code: &str) -> QuicClient {
     QuicClient::new(decented_net::join(cfg, id, code))
 }
 
-/// Join a room found by [`browse_nearby`].
+/// Join a room found by [`browse_nearby`]. Only its own address on this
+/// network is dialled, with no relay or other internet connection whatever
+/// `cfg` says, and the host may be a guest (not signed in).
 pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient {
-    QuicClient::new(decented_net::join_lan(cfg, id, room))
+    QuicClient { nearby: true, ..QuicClient::new(decented_net::join_lan(&cfg.clone().lan_only(), id, room)) }
 }
+
+/// Join a host over a virtual link (Bluetooth) this phone opened. As
+/// [`join_nearby`], the host may be a guest.
+pub fn join_virtual(cfg: &NetConfig, id: &Identity, link: decented_net::VirtualLink) -> QuicClient {
+    QuicClient { nearby: true, ..QuicClient::new(decented_net::join_virtual(&cfg.clone().lan_only(), id, link)) }
+}
+
+/// Go back to a nearby host this phone was already playing with, at the same
+/// local address. If it cannot show an approval now, it must still be
+/// `host_key`: nobody else at that address is taken for it.
+pub(crate) fn rejoin_nearby(cfg: &NetConfig, id: &Identity, addr: std::net::SocketAddr, token: &str, host_key: [u8; 32]) -> QuicClient {
+    QuicClient {
+        nearby: crate::migration::is_lan_ip(addr.ip()),
+        guest_host_key: Some(host_key),
+        ..QuicClient::new(decented_net::join_addr(cfg, id, addr, token))
+    }
+}
+
+/// What a host tells someone it turns away for want of a My Signet approval.
+/// The joiner's app compares it whole; it never shows a host's own words here.
+pub const SIGN_IN_TO_JOIN: &str = "Sign in with My Signet to join this room.";
 
 /// Join by invite (online, through the relays): the Keep's runtime public key
 /// and the invite's secret are the two halves of an invite link (see
@@ -116,6 +153,19 @@ pub struct QuicHost {
     /// Which admission token each approved peer proved.
     admitted: std::collections::HashMap<PeerKey, Admission>,
     gate: Option<AdmissionGate>,
+    /// Peers seated with no valid approval (see [`QuicHost::set_nearby_guests`]).
+    guests: std::collections::HashSet<PeerKey>,
+    nearby_guests: bool,
+    /// Set only by [`host_virtual_room`]: never inferred from a peer's path.
+    virtual_host: bool,
+}
+
+/// Whether someone without a My Signet approval may be seated. `admitted_by`
+/// is the token Fray checked: a joiner's `path` is its own claim, so it has no
+/// say. A virtual host has no local-network token, but everyone who reaches
+/// it came over a link it opened.
+fn takes_guest(nearby_guests: bool, gated: bool, virtual_host: bool, admitted_by: Admission) -> bool {
+    nearby_guests && !gated && (virtual_host || admitted_by == Admission::Lan)
 }
 
 impl QuicHost {
@@ -128,7 +178,28 @@ impl QuicHost {
             paths: Default::default(),
             admitted: Default::default(),
             gate: None,
+            guests: Default::default(),
+            nearby_guests: false,
+            virtual_host: false,
         }
+    }
+
+    /// Let people nearby in without a My Signet approval, as guests: those who
+    /// proved this room's local-network token, or anyone on a
+    /// [`host_virtual_room`]. Off by default, and only the app's own rooms
+    /// turn it on. Joins by code or invite always need an approval, and a room
+    /// with an [`AdmissionGate`] takes no guests at all.
+    pub fn set_nearby_guests(&mut self, on: bool) {
+        self.nearby_guests = on;
+    }
+
+    /// Whether this seated peer is a guest: no approval, or one that ended.
+    pub fn is_guest(&self, peer: PeerKey) -> bool {
+        self.guests.contains(&peer)
+    }
+
+    fn seated(&self, peer: PeerKey) -> bool {
+        self.approved.contains_key(&peer) || self.guests.contains(&peer)
     }
 
     /// Put a gate in front of admission (see [`AdmissionGate`]). The Keep uses
@@ -191,6 +262,9 @@ impl QuicHost {
                 paths: Default::default(),
                 admitted: Default::default(),
                 gate: None,
+                guests: Default::default(),
+                nearby_guests: false,
+                virtual_host: false,
             },
         )
     }
@@ -214,31 +288,45 @@ impl QuicHost {
 
 impl HostTransport for QuicHost {
     fn poll(&mut self) -> Option<HostNetEvent> {
-        let h = self.handle.as_ref()?;
         let now = unix_now();
-        if let Some(peer) = self.approved.iter().find_map(|(&peer, &until)| (until <= now).then_some(peer)) {
+        while let Some(peer) = self.approved.iter().find_map(|(&peer, &until)| (until <= now).then_some(peer)) {
             self.approved.remove(&peer);
+            // Someone nearby plays on, as a guest. Someone online has to go,
+            // but not for good: they may sign in again and come back.
+            if self.admitted.get(&peer).is_some_and(|&by| takes_guest(self.nearby_guests, self.gate.is_some(), self.virtual_host, by)) {
+                log::info!("[net] peer {peer}'s approval ended; playing on as a guest");
+                self.guests.insert(peer);
+                continue;
+            }
             self.paths.remove(&peer);
             self.admitted.remove(&peer);
-            h.kick(PeerId(peer));
+            if let Some(h) = &self.handle {
+                h.disconnect_with_reason(PeerId(peer), SIGN_IN_TO_JOIN);
+            }
             return Some(HostNetEvent::Left { peer });
         }
+        let h = self.handle.as_ref()?;
         loop {
             match h.poll()? {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, admitted_by, .. } => {
-                    let Ok(info) = verify_persona(attestation.as_deref(), &nostr::PublicKey::from_byte_array(pubkey.to_bytes()), now) else {
-                        h.kick(peer);
+                    // An approval that does not check out goes no further than
+                    // here: a guest is seated exactly as if it had sent none.
+                    let info = verify_persona(attestation.as_deref(), &nostr::PublicKey::from_byte_array(pubkey.to_bytes()), now).ok();
+                    if info.is_none() && !takes_guest(self.nearby_guests, self.gate.is_some(), self.virtual_host, admitted_by) {
+                        log::info!("[net] {peer} refused: no valid My Signet approval");
+                        // Not a ban: the same phone may sign in, or join nearby.
+                        h.disconnect_with_reason(peer, SIGN_IN_TO_JOIN);
                         continue;
-                    };
+                    }
                     let path = match path {
                         PathKind::Lan => LinkPath::Lan,
                         PathKind::Direct => LinkPath::Direct,
                         PathKind::Relayed => LinkPath::Relayed,
                         PathKind::Virtual => LinkPath::Bluetooth,
                     };
-                    if let Some(gate) = self.gate.as_mut() {
+                    if let (Some(gate), Some(info)) = (self.gate.as_mut(), info.as_ref()) {
                         let join = JoinInfo { peer: peer.0, admitted_by, persona: info.persona.to_bytes(), path };
                         if let Err(why) = gate(&join) {
                             log::info!("[net] {peer} refused: {why}");
@@ -247,7 +335,10 @@ impl HostTransport for QuicHost {
                             continue;
                         }
                     }
-                    self.approved.insert(peer.0, info.valid_until);
+                    match info {
+                        Some(info) => { self.approved.insert(peer.0, info.valid_until); }
+                        None => { self.guests.insert(peer.0); }
+                    }
                     self.admitted.insert(peer.0, admitted_by);
                     self.paths.insert(peer.0, path);
                     return Some(HostNetEvent::Joined { peer: peer.0, path });
@@ -255,16 +346,17 @@ impl HostTransport for QuicHost {
                 HostEvent::PeerLeft { peer, reason } => {
                     self.paths.remove(&peer.0);
                     self.admitted.remove(&peer.0);
-                    if self.approved.remove(&peer.0).is_none() { continue; }
+                    let seated = self.guests.remove(&peer.0) | self.approved.remove(&peer.0).is_some();
+                    if !seated { continue; }
                     log::info!("[net] {peer} left: {reason:?}");
                     return Some(HostNetEvent::Left { peer: peer.0 });
                 }
                 HostEvent::Reliable { peer, bytes } => {
-                    if !self.approved.contains_key(&peer.0) { continue; }
+                    if !self.seated(peer.0) { continue; }
                     return Some(HostNetEvent::Reliable { peer: peer.0, bytes: bytes.to_vec() })
                 }
                 HostEvent::Lossy { peer, bytes } => {
-                    if !self.approved.contains_key(&peer.0) { continue; }
+                    if !self.seated(peer.0) { continue; }
                     return Some(HostNetEvent::Lossy { peer: peer.0, bytes: bytes.to_vec() });
                 }
             }
@@ -321,6 +413,10 @@ impl HostTransport for QuicHost {
         self.handle.as_ref()?.rtt_ms(PeerId(peer))
     }
 
+    fn guest(&self, peer: PeerKey) -> bool {
+        self.is_guest(peer)
+    }
+
     fn shutdown(&mut self) {
         if let Some(h) = self.handle.take() {
             h.shutdown();
@@ -336,6 +432,13 @@ pub struct QuicClient {
     failed: Option<(JoinStage, FailReason)>,
     /// Joined by invite, so a failure is worded for a Keep, not a code.
     invite: bool,
+    /// This phone dialled the host over the local network or a virtual link
+    /// itself, so the host need not be signed in. Set by the nearby joins
+    /// above and nothing else: never by a code, a link or an invite, even when
+    /// one of those finds the host on this network.
+    nearby: bool,
+    /// The one key a host without an approval may have (a nearby rejoin).
+    guest_host_key: Option<[u8; 32]>,
 }
 
 impl QuicClient {
@@ -346,7 +449,15 @@ impl QuicClient {
             path: None,
             failed: None,
             invite: false,
+            nearby: false,
+            guest_host_key: None,
         }
+    }
+
+    /// Connected to a host whose approval checked out and still holds. False
+    /// for a nearby host playing as a guest.
+    pub fn host_signed_in(&self) -> bool {
+        self.allowed_until.is_some_and(|until| until > unix_now())
     }
 
     /// Where and why the join failed, once its `Failed` event was polled.
@@ -650,6 +761,11 @@ fn stage_text(stage: JoinStage) -> &'static str {
 
 impl ClientTransport for QuicClient {
     fn poll(&mut self) -> Option<ClientNetEvent> {
+        if self.nearby && self.allowed_until.is_some_and(|until| until <= unix_now()) {
+            // The host is still the one this phone found nearby: play on.
+            log::info!("[net] the nearby host's approval ended; it plays on as a guest");
+            self.allowed_until = None;
+        }
         let h = self.handle.as_ref()?;
         if self.allowed_until.is_some_and(|until| until <= unix_now()) {
             self.reject();
@@ -666,6 +782,10 @@ impl ClientTransport for QuicClient {
                 });
                 match check_persona(attestation.as_deref(), &nostr::PublicKey::from_byte_array(host_pubkey.to_bytes()), unix_now()) {
                     Ok(until) => self.allowed_until = Some(until),
+                    Err(_) if self.nearby && self.guest_host_key.is_none_or(|key| key == host_pubkey.to_bytes()) => {
+                        log::info!("[net] the nearby host is not signed in");
+                        self.allowed_until = None;
+                    }
                     Err(_) => {
                         self.reject();
                         return Some(ClientNetEvent::Failed("Couldn't confirm the host's My Signet approval.".into()));
@@ -688,7 +808,10 @@ impl ClientTransport for QuicClient {
             ClientEvent::Lossy(b) => ClientNetEvent::Lossy(b.to_vec()),
             ClientEvent::Disconnected { reason } => ClientNetEvent::Disconnected {
                 host_left: reason == DisconnectReason::HostLeft,
-                reason: format!("{reason:?}"),
+                reason: match reason {
+                    DisconnectReason::KickedWith(why) if why == SIGN_IN_TO_JOIN => why,
+                    reason => format!("{reason:?}"),
+                },
             },
         })
     }
@@ -809,5 +932,24 @@ mod persona_tests {
         assert!(check_persona(Some(&valid), &runtime.public_key(), now + 100 * 86400).is_err());
         let tampered = valid.replace("stampede", "stampede-edited");
         assert!(check_persona(Some(&tampered), &runtime.public_key(), now).is_err());
+    }
+}
+
+#[cfg(test)]
+mod guest_tests {
+    use super::*;
+
+    #[test]
+    fn only_people_nearby_are_guests_and_only_where_the_room_takes_them() {
+        let invite = Admission::Invite(InviteId::of(&[1; 32]));
+        let all = [Admission::Code, Admission::Lan, invite, Admission::Other];
+        let taken = |on, gated, virtual_host| all.map(|by| takes_guest(on, gated, virtual_host, by));
+        assert_eq!(taken(true, false, false), [false, true, false, false]);
+        // Whoever reaches a virtual host came over its own radio link.
+        assert_eq!(taken(true, false, true), [true; 4]);
+        for virtual_host in [false, true] {
+            assert_eq!(taken(false, false, virtual_host), [false; 4], "off by default");
+            assert_eq!(taken(true, true, virtual_host), [false; 4], "a gated room (a Keep)");
+        }
     }
 }

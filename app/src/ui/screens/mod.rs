@@ -194,6 +194,13 @@ pub trait Screen {
     fn uses_online(&self) -> bool {
         false
     }
+
+    /// Opening this screen starts an online game (a room code, a link, an
+    /// invite, a Keep, a room with a code), so it needs My Signet's approval
+    /// first. A game on the same Wi-Fi does not.
+    fn needs_online(&self) -> bool {
+        false
+    }
 }
 
 /// The screens `--shot` and `--screen` can name, plus staged variants (`*_sample`)
@@ -203,7 +210,7 @@ pub const SCREENS: &[(&str, fn() -> Box<dyn Screen>)] = &[
     ("migration_picker_sample", || Box::new(migration::SampleScreen::new(1))),
     ("migration_sheet_sample", || Box::new(migration::SampleScreen::new(2))),
     ("migration_stopped_sample", || Box::new(migration::SampleScreen::new(3))),
-    ("signin", || Box::new(account::AccountScreen::sample())),
+    ("signin", || Box::new(account::AccountScreen::manage())),
     ("play_online", || Box::new(account::AccountScreen::online(None))),
     ("designer", || Box::new(designer::DesignerScreen::new())),
     ("designer_sample", || Box::new(designer::DesignerScreen::sample())),

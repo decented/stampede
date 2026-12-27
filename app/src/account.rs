@@ -1,4 +1,6 @@
-//! My Signet owns sign-in and online approval; local play only needs sign-in.
+//! My Signet owns sign-in and online approval, and only online play needs
+//! either. Racing alone, the track designer and games on the same Wi-Fi work
+//! signed out, under the name the player typed.
 
 use decented_net::Identity;
 use decented_signet::{PermissionAsk, PermissionEvent, SignIn, SignInEvent, Signet, SignetConfig, SignOutOutcome, Task};
@@ -58,6 +60,7 @@ impl Account {
     pub fn signed_in(&self) -> bool { self.signet.as_ref().is_some_and(Signet::is_signed_in) }
     pub fn online_allowed(&self) -> bool { self.signet.as_ref().is_some_and(|s| s.is_signed_in() && s.attestation_json().is_some()) }
     pub fn name(&self) -> Option<String> { self.signet.as_ref().and_then(Signet::display_name) }
+    pub fn signing_out(&self) -> bool { self.signing_out.is_some() }
     pub fn busy(&self) -> bool { self.login.is_some() || self.permission.is_some() || self.signing_out.is_some() }
 
     fn retire_key(&mut self) -> Result<(), String> {
@@ -153,7 +156,7 @@ impl Account {
                 PermissionEvent::Approved(_) => {
                     self.permission = None; self.link_ready = false; self.message = "Online play approved.".into();
                 }
-                PermissionEvent::Denied => { self.permission = None; self.link_ready = false; self.message = "Not allowed this time. You can still play solo.".into(); }
+                PermissionEvent::Denied => { self.permission = None; self.link_ready = false; self.message = "Not allowed this time. You can still race solo and nearby.".into(); }
                 PermissionEvent::TimedOut => { self.permission = None; self.link_ready = false; self.message = "No answer yet. Ask again and keep My Signet open.".into(); }
                 PermissionEvent::Failed { reason } => { self.permission = None; self.link_ready = false; self.message = reason; }
             }
@@ -164,7 +167,7 @@ impl Account {
                 self.signet = None;
                 if let Err(reason) = self.retire_key() { self.message = reason; return; }
             }
-            self.message = "Signed out. Sign in to play.".into();
+            self.message = "Signed out. You can still race solo and nearby.".into();
         }
         if std::mem::take(&mut self.open_link) {
             let link = self.login.as_ref().map(SignIn::app_link)
@@ -176,17 +179,33 @@ impl Account {
     }
 }
 
-/// All real host/join paths check persisted approval again, before opening sockets.
+fn load_identity(dir: &Path) -> Result<Identity, String> {
+    Identity::load_or_create(dir).map_err(|e| format!("Couldn't create this phone's network key: {e}"))
+}
+
+/// Every online host and join path (a room code, a link, an invite, a Keep)
+/// checks the saved approval again here, before opening sockets.
 pub fn identity_for_online(dir: &Path) -> Result<Identity, String> {
-    let identity = Identity::load_or_create(dir)?;
+    let identity = load_identity(dir)?;
     let signet = Signet::open(config(dir), signet_keys(&identity));
-    if !signet.is_signed_in() { return Err("Sign in with My Signet to play.".into()); }
+    if !signet.is_signed_in() { return Err("Sign in with My Signet to play online.".into()); }
     let attestation = signet.attestation_json().ok_or("Ask My Signet to approve online play first.")?;
     Ok(identity.with_attestation(attestation))
 }
 
+/// For games on the same Wi-Fi, and nothing else: with the approval if there
+/// is a valid one, and as a guest (no attestation at all) if not.
+pub fn identity_for_nearby(dir: &Path) -> Result<Identity, String> {
+    let identity = load_identity(dir)?;
+    let signet = Signet::open(config(dir), signet_keys(&identity));
+    Ok(match signet.attestation_json().filter(|_| signet.is_signed_in()) {
+        Some(attestation) => identity.with_attestation(attestation),
+        None => identity,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine as _;
     use decented_signet::relay::FakeNetwork;
@@ -207,13 +226,16 @@ mod tests {
         Url::parse(link).unwrap().query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned()
     }
     fn response(net: &FakeNetwork, persona: &Keys, link: &str, permission: bool, allowed: bool) {
+        respond(net, persona, link, permission, allowed, "Test racer");
+    }
+    fn respond(net: &FakeNetwork, persona: &Keys, link: &str, permission: bool, allowed: bool, name: &str) {
         let challenge = field(link, "challenge");
         let session = PublicKey::from_hex(&field(link, "sessionPubkey")).unwrap();
         let (body, status) = if !permission {
             let auth = EventBuilder::new(Kind::Custom(21236), "")
                 .tags([Tag::parse(["challenge", &challenge]).unwrap(), Tag::parse(["origin", &field(link, "origin")]).unwrap()])
                 .sign_with_keys(persona).unwrap();
-            (json!({"type":"signet-auth-response", "requestId":challenge, "authEvent":auth, "displayName":"Test racer"}), "approved")
+            (json!({"type":"signet-auth-response", "requestId":challenge, "authEvent":auth, "displayName":name}), "approved")
         } else if allowed {
             let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field(link, "template")).unwrap();
             let mut unsigned: Value = serde_json::from_slice(&raw).unwrap();
@@ -242,6 +264,51 @@ mod tests {
             assert!(Instant::now() < until, "timed out: {}", account.message);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// An account in `dir` signed in as `name`, with online play approved,
+    /// answered by an in-memory My Signet (nothing leaves the process).
+    pub(crate) fn approved_account(dir: &Path, name: &str) -> Account {
+        let mut account = Account::open(dir);
+        let identity = Identity::load_or_create(dir).unwrap();
+        let net = FakeNetwork::new();
+        let mut cfg = config(dir);
+        cfg.relays = vec![RELAY.into()]; cfg.signin_relays = vec![RELAY.into()];
+        account.signet = Some(Signet::with_connector(cfg, signet_keys(&identity), Arc::new(net.clone())));
+        let mut platform = RecordingPlatform::default();
+        let persona = Keys::generate();
+        account.sign_in();
+        wait(&mut account, &mut platform, |_, p| !p.opened.is_empty());
+        respond(&net, &persona, &platform.opened[0], false, true, name);
+        wait(&mut account, &mut platform, |a, _| a.signed_in() && !a.busy());
+        account.ask_online();
+        wait(&mut account, &mut platform, |_, p| p.opened.len() >= 2);
+        respond(&net, &persona, &platform.opened[1], true, true, name);
+        wait(&mut account, &mut platform, |a, _| a.online_allowed() && !a.busy());
+        account
+    }
+
+    /// Sign out and see it through.
+    pub(crate) fn sign_out(account: &mut Account) {
+        account.sign_out();
+        wait(account, &mut RecordingPlatform::default(), |a, _| !a.busy());
+    }
+
+    #[test]
+    fn nearby_needs_no_account_and_carries_an_approval_only_while_it_is_valid() {
+        let dir = std::env::temp_dir().join(format!("stampede-nearby-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fresh = identity_for_nearby(&dir).unwrap();
+        assert!(fresh.attestation().is_none(), "a guest sends nothing");
+        assert_eq!(identity_for_online(&dir).err().as_deref(), Some("Sign in with My Signet to play online."));
+        assert_eq!(identity_for_nearby(&dir).unwrap().pubkey(), fresh.pubkey(), "the same phone each time");
+        let mut account = approved_account(&dir, "Test racer");
+        assert!(identity_for_nearby(&dir).unwrap().attestation().is_some());
+        assert!(identity_for_online(&dir).is_ok());
+        sign_out(&mut account);
+        assert!(identity_for_nearby(&dir).unwrap().attestation().is_none());
+        assert!(identity_for_online(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

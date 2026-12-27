@@ -47,7 +47,7 @@ pub struct SettingsScreen {
     started: bool,
 }
 
-struct Keypad {
+pub(super) struct Keypad {
     buf: String,
     shift: bool,
     /// Seconds open.
@@ -57,7 +57,7 @@ struct Keypad {
 }
 
 impl Keypad {
-    fn new(name: &str) -> Keypad {
+    pub(super) fn new(name: &str) -> Keypad {
         Keypad { buf: name.to_string(), shift: name.is_empty(), age: 0.0, url: false }
     }
 
@@ -71,6 +71,17 @@ impl Keypad {
         } else {
             NAME_MAX
         }
+    }
+
+    /// A frame longer open.
+    pub(super) fn tick(&mut self, dt: f32) {
+        self.age += dt;
+    }
+
+    /// Take what was typed as the player's name (emptied: a made-up one).
+    pub(super) fn name_into(&self, profile: &mut crate::platform::data_dir::Profile) {
+        let n = self.buf.trim();
+        profile.name = if n.is_empty() { profile.fallback_name() } else { n.to_string() };
     }
 
     fn press(&mut self, c: char) {
@@ -243,7 +254,7 @@ impl Screen for SettingsScreen {
         #[cfg(target_os = "android")]
         let _ = first;
         if let Some(k) = self.keypad.as_mut() {
-            k.age += ctx.dt;
+            k.tick(ctx.dt);
         }
         // save once the finger lifts after a change
         if self.dirty && ctx.touches.active().is_empty() {
@@ -355,14 +366,29 @@ impl Screen for SettingsScreen {
                     let panel = left.translate(off);
                     let p = ui.painter().clone();
                     widgets::panel(&p, panel, 20.0);
-                    // name
-                    let c = row(&p, panel, 0, if ctx.account.is_some() { "My Signet" } else { "Name" }, None);
-                    let name = ctx.profile.name.clone();
-                    let b = widgets::button(ui, Rect::from_min_max(c.min, c.max).shrink2(vec2(0.0, -2.0)), "set-name", &Btn::new(&name).size(17.0));
-                    p.text(pos2(c.right() - 14.0, c.center().y), Align2::RIGHT_CENTER, if ctx.account.is_some() { "account" } else { "edit" }, theme::ui_bold(10.5), theme::TEXT_DIM);
+                    // name: the persona's while online play is approved, else the
+                    // player's own to edit, with the way to sign in beside it
+                    let persona = ctx.profile.persona.is_some();
+                    let c = row(&p, panel, 0, if persona { "My Signet" } else { "Name" }, None);
+                    let name = ctx.profile.shown_name().to_string();
+                    let mut nr = Rect::from_min_max(c.min, c.max).shrink2(vec2(0.0, -2.0));
+                    if let Some(account) = ctx.account.as_ref().filter(|_| !persona) {
+                        // "Name" is a short label: the two buttons share the rest of the row.
+                        nr.min.x = panel.left() + 16.0 + 52.0;
+                        let aw = 84.0;
+                        let ar = Rect::from_min_max(pos2(nr.right() - aw, nr.top()), nr.max);
+                        nr.max.x = ar.left() - 6.0;
+                        let label = if account.signed_in() { "Account" } else { "Sign in" };
+                        if widgets::button(ui, ar, "set-account", &Btn::new(label).size(15.0)).clicked() && !keypad_open {
+                            feedback::tap(ctx);
+                            out = Transition::Push(Box::new(super::account::AccountScreen::manage()));
+                        }
+                    }
+                    let b = widgets::button(ui, nr, "set-name", &Btn::new(&name).size(17.0));
+                    p.text(pos2(nr.right() - 10.0, nr.center().y), Align2::RIGHT_CENTER, if persona { "account" } else { "edit" }, theme::ui_bold(10.5), theme::TEXT_DIM);
                     if b.clicked() && !keypad_open {
                         feedback::tap(ctx);
-                        if ctx.account.is_some() {
+                        if persona {
                             out = Transition::Push(Box::new(super::account::AccountScreen::manage()));
                         } else { keypad = Some(Keypad::new(&ctx.profile.name)); }
                     }
@@ -523,8 +549,7 @@ impl Screen for SettingsScreen {
                         keypad = None;
                     }
                     Some(true) => {
-                        let n = k.buf.trim().to_string();
-                        ctx.profile.name = if n.is_empty() { ctx.profile.fallback_name() } else { n };
+                        k.name_into(ctx.profile);
                         dirty = true;
                         feedback::select(ctx);
                         keypad = None;
@@ -551,7 +576,7 @@ impl Screen for SettingsScreen {
 }
 
 /// The modal keypad: the name field, digits, QWERTY, shift, backspace, space, Done.
-fn draw_keypad(ctx: &mut Ctx, ui: &mut egui::Ui, safe: Rect, k: &mut Keypad, close: &mut Option<bool>) {
+pub(super) fn draw_keypad(ctx: &mut Ctx, ui: &mut egui::Ui, safe: Rect, k: &mut Keypad, close: &mut Option<bool>) {
     let e = ease_out_back(phase(k.age, 0.0, 0.32)).min(1.04);
     let p0 = ui.painter().clone();
     p0.rect_filled(ctx.viewport.screen, 0.0, rgba(6, 2, 14, 0.82 * ease_out_cubic(phase(k.age, 0.0, 0.2))));

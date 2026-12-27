@@ -111,7 +111,7 @@ impl Screen for MenuScreen {
             let chip_rect = Rect::from_min_size(pos2(safe.left() + S4, safe.top() + S3 + wsize * 1.45), vec2(wsize * 4.6, 34.0));
             widgets::staged(ui, chip_e, vec2(-24.0, 0.0), |ui, off| {
                 let r = chip_rect.translate(off);
-                let name = ctx.profile.name.clone();
+                let name = ctx.profile.shown_name().to_string();
                 let resp = widgets::button(ui, r, "menu-profile", &Btn::ghost(&name).size(15.0));
                 let p = ui.painter().clone();
                 widgets::chip(&p, pos2(r.right() - 17.0, r.center().y), 9.0, art::from_f3(ch.body));

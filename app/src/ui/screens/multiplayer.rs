@@ -1,5 +1,6 @@
-//! Multiplayer: Host (opens a room and its lobby), Join by code and Nearby, Join
+//! Multiplayer: Host online (opens a room and its lobby), Join by code and Nearby, Join
 //! with invite (a pasted Keep link) and My Keeps (Keeps joined before, one tap to rejoin).
+//! Nearby needs no sign-in, to host or to join; everything else here does.
 
 use super::common;
 use super::join::JoinScreen;
@@ -26,7 +27,7 @@ pub enum OnlineKind {
 impl OnlineKind {
     fn title(self) -> &'static str {
         match self {
-            OnlineKind::Host => "Host a game",
+            OnlineKind::Host => "Host online",
             OnlineKind::Join => "Join by code",
             OnlineKind::Nearby => "Nearby games",
         }
@@ -42,7 +43,7 @@ impl OnlineKind {
         match self {
             OnlineKind::Host => "Open a room, share the six-letter code and fill the empty seats with bots.",
             OnlineKind::Join => "Type a friend's room code and drop straight onto their grid.",
-            OnlineKind::Nearby => "Find games on the same Wi-Fi, no code needed.",
+            OnlineKind::Nearby => "Host or find games on the same Wi-Fi. No code and no sign-in.",
         }
     }
 }
@@ -201,19 +202,23 @@ impl Screen for MultiplayerScreen {
             let invite_h = if portrait { 114.0 } else { INVITE_BAR_H };
             let block_h = if has_keeps { body.height() } else { cards_h + gap + invite_h };
             let y = body.top() + if has_keeps { 0.0 } else { (body.height() - block_h) / 2.0 - 4.0 };
+            // Signed out, the card that works straight away stands out, and the others say why not.
+            let signed_out = super::account::needs_sign_in(ctx);
             for (i, kind) in [OnlineKind::Host, OnlineKind::Join, OnlineKind::Nearby].into_iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(body.left() + if portrait { 0.0 } else { i as f32 * (w + gap) }, y + if portrait { i as f32 * (card_h + gap) } else { 0.0 }), vec2(w, card_h));
                 let foot = match kind {
+                    OnlineKind::Nearby => "Same Wi-Fi, no sign-in",
+                    _ if signed_out => "Needs My Signet",
                     OnlineKind::Host => "Up to 8 racers",
                     OnlineKind::Join => "6-letter code",
-                    OnlineKind::Nearby => "Same Wi-Fi",
                 };
+                let hero = kind == if signed_out { OnlineKind::Nearby } else { OnlineKind::Host };
                 let e = widgets::enter(t, i + 1);
                 let clicked = widgets::staged(ui, e, vec2(0.0, 40.0), |ui, off| {
                     if portrait || has_keeps {
-                        mini_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), foot, kind.icon(), i == 0, tm + i as f32)
+                        mini_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), foot, kind.icon(), hero, tm + i as f32)
                     } else {
-                        big_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), kind.blurb(), foot, kind.icon(), i == 0, tm + i as f32)
+                        big_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), kind.blurb(), foot, kind.icon(), hero, tm + i as f32)
                     }
                 });
                 if clicked {
@@ -415,20 +420,23 @@ fn mini_card(ui: &mut egui::Ui, rect: Rect, salt: &str, title: &str, foot: &str,
     resp.clicked()
 }
 
-/// Open the screen behind a card. Hosting opens the room first.
+/// Open the screen behind a card. Hosting opens the room first, so it asks for
+/// My Signet here; the engine asks before the join screen.
 fn open(ctx: &mut Ctx, kind: OnlineKind) -> Transition {
-    if let Some(gate) = super::account::gate(ctx) { return gate; }
     match kind {
-        OnlineKind::Host => match OnlineSession::host(ctx.data_dir, &ctx.profile.name, ctx.profile.character, HostConfig::default()) {
-            Ok(s) => {
-                ctx.online.put(s);
-                Transition::Push(Box::new(LobbyScreen::new()))
+        OnlineKind::Host => {
+            if let Some(gate) = super::account::gate(ctx) { return gate; }
+            match OnlineSession::host(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, HostConfig::default()) {
+                Ok(s) => {
+                    ctx.online.put(s);
+                    Transition::Push(Box::new(LobbyScreen::new()))
+                }
+                Err(e) => {
+                    ctx.say(e);
+                    Transition::None
+                }
             }
-            Err(e) => {
-                ctx.say(e);
-                Transition::None
-            }
-        },
+        }
         OnlineKind::Join => Transition::Push(Box::new(JoinScreen::new())),
         OnlineKind::Nearby => Transition::Push(Box::new(NearbyScreen::new())),
     }

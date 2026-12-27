@@ -63,6 +63,9 @@ impl HostTransport for Link {
     fn rtt_ms(&self, _: Peer) -> Option<u32> {
         Some(40)
     }
+    fn guest(&self, _: Peer) -> bool {
+        false
+    }
     fn shutdown(&mut self) {
         self.0.lock().unwrap().effects.push(Effect::Shutdown);
     }

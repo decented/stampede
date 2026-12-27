@@ -97,6 +97,9 @@ impl HostTransport for SharedHost {
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
         self.with(|h| h.rtt_ms(peer)).flatten()
     }
+    fn guest(&self, peer: PeerKey) -> bool {
+        self.with(|h| h.is_guest(peer)).unwrap_or(false)
+    }
     fn shutdown(&mut self) {
         // The QUIC host blocks up to a second flushing its close to the peers:
         // never on the UI thread.
@@ -243,6 +246,9 @@ pub struct OnlineSession {
     keep_key: Option<[u8; 32]>,
     /// Session time this device resumed after a takeover.
     resumed_at: Option<u64>,
+    /// Hosted for, or joined from, the same Wi-Fi: it needs no My Signet
+    /// approval. Set where the session is made, never worked out from it.
+    nearby: bool,
 }
 
 /// An away period this long counts as "you left the game" in messages.
@@ -285,6 +291,7 @@ impl OnlineSession {
             keep_join: false,
             keep_key: None,
             resumed_at: None,
+            nearby: false,
         }
     }
 
@@ -294,14 +301,35 @@ impl OnlineSession {
         crate::dev::autopilot()
     }
 
-    /// Open a room: the code online and the beacon on the LAN at once.
+    /// Open a room: the code online and the beacon on the LAN at once. The
+    /// code needs My Signet; people on this Wi-Fi join from Nearby without it.
     pub fn host(data_dir: &Path, name: &str, character: u8, cfg: HostConfig) -> Result<OnlineSession, String> {
         let net = crate::platform::net_config(data_dir);
-        let id = crate::account::identity_for_online(&net.data_dir).map_err(|e| format!("Couldn't create this phone's network key: {e}"))?;
-        let quic = race_session::host_room(&net, &id, &format!("{name}'s race"));
+        let id = crate::account::identity_for_online(&net.data_dir)?;
+        let mut quic = race_session::host_room(&net, &id, &format!("{name}'s race"));
+        quic.set_nearby_guests(true);
         let mut s = Self::network_host(net, id, quic, name, character, cfg);
         s.autopilot = Self::dev_autopilot(data_dir);
         Ok(s)
+    }
+
+    /// Open a room on this Wi-Fi only: no online code, no internet connection
+    /// and no sign-in, for the host or for anyone who joins.
+    pub fn host_nearby(data_dir: &Path, name: &str, character: u8, cfg: HostConfig) -> Result<OnlineSession, String> {
+        let net = crate::platform::net_config(data_dir).lan_only();
+        let id = crate::account::identity_for_nearby(&net.data_dir)?;
+        let mut s = Self::open_nearby(net, id, name, character, cfg);
+        s.autopilot = Self::dev_autopilot(data_dir);
+        Ok(s)
+    }
+
+    fn open_nearby(net: decented_net::NetConfig, id: decented_net::Identity, name: &str, character: u8, cfg: HostConfig) -> OnlineSession {
+        let net = net.lan_only();
+        let mut quic = race_session::host_room(&net, &id, &format!("{name}'s race"));
+        quic.set_nearby_guests(true);
+        let mut s = Self::network_host(net, id, quic, name, character, cfg);
+        s.nearby = true;
+        s
     }
 
     /// A room on `quic` (opened with `net` and `id`), with the host's own
@@ -319,6 +347,7 @@ impl OnlineSession {
         let (mut host, me) =
             host_with_local_player(Some(Box::new(link.clone())), cfg, name, character);
         host.set_le_mans_start(true);
+        host.set_own_guest(id.attestation().is_none());
         log::info!("online: hosting room {}", code.as_deref().unwrap_or("?"));
         let mut s = OnlineSession::wrap(me, Some(host), Some(link));
         s.mig = Some(MigrationNet {
@@ -380,6 +409,14 @@ impl OnlineSession {
         Ok(s)
     }
 
+    /// As [`Self::host_nearby`], on this track.
+    pub fn host_nearby_custom(data_dir: &Path, name: &str, character: u8, track: &CustomTrack) -> Result<OnlineSession, String> {
+        race_core::custom::to_def(track).map_err(|e| e.to_string())?;
+        let mut s = Self::host_nearby(data_dir, name, character, HostConfig::default())?;
+        s.select_custom_track(track)?;
+        Ok(s)
+    }
+
     pub fn select_custom_track(&mut self, track: &CustomTrack) -> Result<(), String> {
         match self.role.host_op(HostOp::Custom(Box::new(track.clone()))) {
             Some(true) => Ok(()),
@@ -428,7 +465,7 @@ impl OnlineSession {
     /// Join by room code.
     pub fn join_code(data_dir: &Path, code: &str, name: &str, character: u8) -> Result<OnlineSession, String> {
         let net = crate::platform::net_config(data_dir);
-        let id = crate::account::identity_for_online(&net.data_dir).map_err(|e| format!("Couldn't create this phone's network key: {e}"))?;
+        let id = crate::account::identity_for_online(&net.data_dir)?;
         log::info!("online: joining room {code}");
         let link = race_session::join_code(&net, &id, code);
         let mut s = Self::network_client(net, id, link, code, None, name, character);
@@ -445,7 +482,7 @@ impl OnlineSession {
     /// secret is never logged.
     pub fn join_invite(data_dir: &Path, host_key: [u8; 32], secret: [u8; 32], name: &str, character: u8) -> Result<OnlineSession, String> {
         let net = crate::platform::net_config(data_dir);
-        let id = crate::account::identity_for_online(&net.data_dir).map_err(|e| format!("Couldn't create this phone's network key: {e}"))?;
+        let id = crate::account::identity_for_online(&net.data_dir)?;
         log::info!("online: joining {}", crate::keeps::describe(&crate::keeps::JoinTarget::Invite { host_key, secret }));
         let link = race_session::join_invite(&net, &id, &secret, host_key);
         let mut s = Self::network_client(net, id, link, "", None, name, character);
@@ -469,10 +506,10 @@ impl OnlineSession {
         proven.pubkey.eq_ignore_ascii_case(&crate::keeps::hex(&key)).then_some(key)
     }
 
-    /// Join a room heard on the LAN.
+    /// Join a room heard on the LAN: no sign-in, and no internet connection.
     pub fn join_nearby(data_dir: &Path, room: &LanRoom, name: &str, character: u8) -> Result<OnlineSession, String> {
-        let net = crate::platform::net_config(data_dir);
-        let id = crate::account::identity_for_online(&net.data_dir).map_err(|e| format!("Couldn't create this phone's network key: {e}"))?;
+        let net = crate::platform::net_config(data_dir).lan_only();
+        let id = crate::account::identity_for_nearby(&net.data_dir)?;
         log::info!("online: joining nearby room {} ({}) at {}", room.name, room.code, room.addr);
         let link = race_session::join_nearby(&net, &id, room);
         let mut s = Self::network_client(
@@ -484,6 +521,7 @@ impl OnlineSession {
             name,
             character,
         );
+        s.nearby = true;
         s.autopilot = Self::dev_autopilot(data_dir);
         Ok(s)
     }
@@ -639,9 +677,14 @@ impl OnlineSession {
     /// Keep passes the host sent since the last call, each with the host's
     /// proven name when the link proved one. A Keep sends one after admitting a
     /// player by code (or on the local network); the engine saves it to My Keeps.
+    /// A Keep is always signed in: one from a host who is not is dropped.
     pub fn take_keep_passes(&mut self) -> Vec<(race_session::KeepPass, Option<String>)> {
         let name = self.me.host_identity().map(|h| h.name.clone());
-        self.me.take_keep_passes().into_iter().map(|p| (p, name.clone())).collect()
+        let passes = self.me.take_keep_passes();
+        if self.host_unproven() {
+            return Vec::new();
+        }
+        passes.into_iter().map(|p| (p, name.clone())).collect()
     }
 
     pub fn can_start(&self) -> bool {
@@ -710,6 +753,41 @@ impl OnlineSession {
         self.is_host() && self.mig.is_some() && !self.has_online_code()
     }
 
+    /// Does this session end with the player's My Signet approval? One made from
+    /// Nearby does not, unless the room is protected: everyone in a protected
+    /// room is signed in.
+    pub fn needs_approval(&self) -> bool {
+        !self.nearby || self.role.armed()
+    }
+
+    /// The approval ended (or was never there) and the game goes on: from now
+    /// on this phone's own player is a guest.
+    pub fn play_as_guest(&mut self) {
+        if let Some(host) = self.host.as_mut() {
+            host.set_own_guest(true);
+        }
+    }
+
+    /// Hosting nearby without a My Signet approval.
+    pub fn signed_out_host(&self) -> bool {
+        self.nearby && self.authority().is_some_and(HostAuthority::own_guest)
+    }
+
+    /// Whether `seat`'s player is not signed in, as far as this phone knows:
+    /// the host says so, or it is the host and could not show it.
+    pub fn not_signed_in(&self, seat: &race_session::SeatView) -> bool {
+        if seat.bot {
+            return false;
+        }
+        self.me().not_signed_in(seat.id) || (seat.host && self.host_unproven())
+    }
+
+    /// Connected to a host who showed no valid approval (only a nearby one can be).
+    fn host_unproven(&self) -> bool {
+        let link = self.mig.as_ref().and_then(|m| m.client.as_ref()).filter(|_| !self.role.armed());
+        link.and_then(|link| link.lock().ok().map(|q| q.link_path().is_some() && !q.host_signed_in())).unwrap_or(false)
+    }
+
     /// This room again, on this Wi-Fi only: a new room with no relays (so no
     /// online code; only such a room can have a backup), the same host, race
     /// settings and bots. A live room can't leave its relays, so the caller
@@ -721,6 +799,9 @@ impl OnlineSession {
         };
         let lobby = self.me.lobby().ok_or("The room isn't open yet.")?;
         let me = lobby.seats.iter().find(|s| s.host).ok_or("The room isn't open yet.")?;
+        if let Some(guest) = lobby.seats.iter().find(|s| self.not_signed_in(s)) {
+            return Err(needs_sign_in(&guest.name));
+        }
         let custom = lobby.custom.and(self.me.custom_track().cloned());
         let cfg = HostConfig {
             track: if custom.is_some() { HostConfig::default().track } else { lobby.track },
@@ -729,9 +810,7 @@ impl OnlineSession {
             bot_level: lobby.bot_level,
             ..HostConfig::default()
         };
-        let net = mig.cfg.clone().lan_only();
-        let quic = race_session::host_room(&net, &mig.identity, &format!("{}'s race", me.name));
-        let mut s = Self::network_host(net, mig.identity.clone(), quic, &me.name, me.character, cfg);
+        let mut s = Self::open_nearby(mig.cfg.clone(), mig.identity.clone(), &me.name, me.character, cfg);
         if let Some(track) = &custom {
             s.select_custom_track(track)?;
             s.set_laps(lobby.laps);
@@ -913,12 +992,18 @@ impl Drop for OnlineSession {
 /// What a player removed from a Keep (their invite revoked) is told.
 pub const KEEP_REMOVED_TEXT: &str = "You were removed from this Keep.";
 
+/// Why a room with `name` in it, not signed in, can't be protected.
+pub fn needs_sign_in(name: &str) -> String {
+    format!("Protecting the room needs everyone signed in: {name} is not.")
+}
+
 /// Why the player's link is gone, in words (None while it is up).
 pub fn dead_text(phase: &ClientPhase) -> Option<String> {
     Some(match phase {
         ClientPhase::Failed(why) => friendly_failure(why),
         ClientPhase::Closed(why) => closed_text(why),
         ClientPhase::HostLeft => "The host left the game.".into(),
+        ClientPhase::Disconnected(why) if why == race_session::SIGN_IN_TO_JOIN => "That game needs a My Signet sign-in.".into(),
         ClientPhase::Disconnected(_) => "Lost the connection to the host.".into(),
         _ => return None,
     })

@@ -117,11 +117,7 @@ impl Engine {
         updates.set_user_relays(profile.relays.clone());
         // Staged screenshots and unit harnesses have no persisted accounts or sockets.
         let account = if opts.shot.is_some() || cfg!(test) { None } else { Some(crate::account::Account::open(&data_dir)) };
-        let first = match &account {
-            Some(a) if !a.signed_in() => Box::new(crate::ui::screens::account::AccountScreen::login(first)) as Box<dyn Screen>,
-            Some(a) if matches!(first.name(), "host" | "join" | "nearby" | "lobby") && !a.online_allowed() => Box::new(crate::ui::screens::account::AccountScreen::online(Some(first))),
-            _ => first,
-        };
+        let first = gate_online(account.as_ref(), first);
         Engine {
             router: Router::new(first),
             svc: Services {
@@ -359,25 +355,27 @@ impl Engine {
         }
     }
 
-    /// Keep account work alive and enforce sign-in before any screen input.
+    /// Keep account work alive, and end an online session whose approval ended.
+    /// A game on the same Wi-Fi goes on: its player is a guest from then on.
     fn account_upkeep(&mut self) {
-        let mut needs_login = false;
-        if let Some(account) = &mut self.svc.account {
-            account.tick(self.svc.platform.as_mut());
-            needs_login = !account.signed_in();
-            if let Some(name) = account.name() {
-                self.svc.profile.name = race_session::proto::sanitize_name(&name, "Rider");
-            }
-            if self.svc.online.is_some() && !account.online_allowed() {
-                self.svc.online.leave();
-                self.svc.toast = Some(Toast { text: "Online approval ended. Ask My Signet again.".into(), left: crate::ui::screens::TOAST_SECS });
-            }
+        let Some(account) = &mut self.svc.account else { return };
+        account.tick(self.svc.platform.as_mut());
+        let allowed = account.online_allowed();
+        // The persona's name stands in for the typed one, and never replaces it.
+        self.svc.profile.persona = account.name().filter(|_| allowed).map(|name| race_session::proto::sanitize_name(&name, "Rider"));
+        if allowed {
+            return;
         }
-        if needs_login && self.router.top().name() != "signin" {
+        let ends = self.svc.online.with(|s| {
+            if !s.needs_approval() {
+                s.play_as_guest();
+                return false;
+            }
+            true
+        });
+        if ends == Some(true) {
             self.svc.online.leave();
-            self.clear_touches();
-            self.router = Router::new(Box::new(crate::ui::screens::account::AccountScreen::login(
-                Box::new(crate::ui::screens::home::HomeScreen::new()))));
+            self.svc.toast = Some(Toast { text: "Online approval ended. Ask My Signet again.".into(), left: crate::ui::screens::TOAST_SECS });
         }
     }
 
@@ -458,20 +456,13 @@ impl Engine {
     /// Apply a transition; true when the event loop must end. A quit first
     /// asks the platform to leave the app its own way: on Android that sends
     /// the game to the background and the loop goes on.
-    fn apply(&mut self, t: crate::ui::screens::Transition) -> bool {
+    pub(crate) fn apply(&mut self, t: crate::ui::screens::Transition) -> bool {
+        use crate::ui::screens::Transition;
+        let account = self.svc.account.as_ref();
         let t = match t {
-            crate::ui::screens::Transition::Push(next) if matches!(next.name(), "join" | "nearby" | "lobby")
-                && self.svc.account.as_ref().is_some_and(|a| !a.online_allowed()) => {
-                crate::ui::screens::Transition::Push(Box::new(crate::ui::screens::account::AccountScreen::online(Some(next))))
-            }
-            crate::ui::screens::Transition::Cut(next) if matches!(next.name(), "host" | "join" | "nearby" | "lobby")
-                && self.svc.account.as_ref().is_some_and(|a| !a.online_allowed()) => {
-                crate::ui::screens::Transition::Cut(Box::new(crate::ui::screens::account::AccountScreen::online(Some(next))))
-            }
-            crate::ui::screens::Transition::Replace(next) if matches!(next.name(), "host" | "join" | "nearby" | "lobby")
-                && self.svc.account.as_ref().is_some_and(|a| !a.online_allowed()) => {
-                crate::ui::screens::Transition::Replace(Box::new(crate::ui::screens::account::AccountScreen::online(Some(next))))
-            }
+            Transition::Push(next) => Transition::Push(gate_online(account, next)),
+            Transition::Cut(next) => Transition::Cut(gate_online(account, next)),
+            Transition::Replace(next) => Transition::Replace(gate_online(account, next)),
             other => other,
         };
         match self.router.apply(t) {
@@ -598,15 +589,28 @@ impl Engine {
     }
 }
 
+/// A screen that is about to go online ([`Screen::needs_online`]) waits behind
+/// the sign-in screen until My Signet has approved online play. Everything
+/// else opens as it is.
+fn gate_online(account: Option<&crate::account::Account>, next: Box<dyn Screen>) -> Box<dyn Screen> {
+    if next.needs_online() && account.is_some_and(|a| !a.online_allowed()) {
+        Box::new(crate::ui::screens::account::AccountScreen::online(Some(next)))
+    } else {
+        next
+    }
+}
+
 /// A rounded message near the bottom centre.
 fn draw_toast(ctx: &egui::Context, vp: &Viewport, toast: &Toast) {
     let a = ((toast.left / 0.3).min(1.0)).clamp(0.0, 1.0);
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stampede-toast")));
-    let galley = p.layout_no_wrap(toast.text.clone(), theme::ui_bold(15.0), theme::TEXT.gamma_multiply(a));
+    // A long sentence takes a second line rather than running off a narrow phone.
+    let galley = p.layout(toast.text.clone(), theme::ui_bold(15.0), theme::TEXT.gamma_multiply(a), vp.safe.width() - 52.0);
     let size = galley.size() + egui::vec2(28.0, 16.0);
-    let rect = egui::Rect::from_center_size(pos2(vp.safe.center().x, vp.safe.bottom() - 36.0), size);
-    p.rect_filled(rect, size.y / 2.0, theme::BG.gamma_multiply(0.92 * a));
-    p.rect_stroke(rect, size.y / 2.0, egui::Stroke::new(1.5_f32, theme::ACCENT.gamma_multiply(a)), egui::StrokeKind::Inside);
+    let rect = egui::Rect::from_center_size(pos2(vp.safe.center().x, vp.safe.bottom() - 18.5 - size.y / 2.0), size);
+    let round = (size.y / 2.0).min(18.0);
+    p.rect_filled(rect, round, theme::BG.gamma_multiply(0.92 * a));
+    p.rect_stroke(rect, round, egui::Stroke::new(1.5_f32, theme::ACCENT.gamma_multiply(a)), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2.0, galley, theme::TEXT);
 }
 
@@ -617,24 +621,71 @@ mod account_tests {
     use crate::haptics::NoHaptics;
     use crate::ui::screens::{account::AccountScreen, settings::SettingsScreen, Transition};
 
-    #[test]
-    fn signed_out_account_cannot_back_through_a_pending_fade_into_local_play() {
-        let dir = std::env::temp_dir().join(format!("stampede-account-back-{}", std::process::id()));
+    fn engine(name: &str, first: Box<dyn Screen>) -> (Engine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("stampede-account-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut e = Engine::new(Box::new(SettingsScreen::new()), Profile::default(), dir.clone(), Options::default(),
+        let mut e = Engine::new(first, Profile::default(), dir.clone(), Options::default(),
             Box::new(RecordingPlatform::default()), Box::new(NoHaptics::default()));
-        e.router.apply(Transition::Push(Box::new(AccountScreen::manage())));
-        for _ in 0..30 { e.router.tick(1.0 / 60.0); }
-        assert_eq!(e.router.names(), ["settings", "play_online"]);
-        e.router.apply(Transition::Pop);
-        assert!(e.router.input_blocked());
         e.svc.account = Some(crate::account::Account::open(&dir));
+        (e, dir)
+    }
+
+    fn run(e: &mut Engine, n: usize) {
+        for _ in 0..n { e.frame(1.0 / 60.0, (2400, 1080), 3.0, egui::RawInput::default()); }
+    }
+
+    #[test]
+    fn a_signed_out_player_stays_where_they_are_and_leaves_the_account_page_freely() {
+        let (mut e, dir) = engine("stay", Box::new(SettingsScreen::new()));
+        run(&mut e, 60);
+        assert_eq!(e.router.names(), ["settings"]);
+        e.apply(Transition::Push(Box::new(AccountScreen::manage())));
+        run(&mut e, 60);
+        assert_eq!(e.router.names(), ["settings", "signin"]);
         e.request_back();
-        e.frame(1.0 / 60.0, (2400, 1080), 3.0, egui::RawInput::default());
-        assert_eq!(e.router.names(), ["signin"]);
-        for _ in 0..30 { e.frame(1.0 / 60.0, (2400, 1080), 3.0, egui::RawInput::default()); }
-        assert_eq!(e.router.names(), ["signin"]);
-        assert!(!e.svc.online.is_some());
+        run(&mut e, 60);
+        assert_eq!(e.router.names(), ["settings"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The gate goes by what a screen is about to do, not by its name.
+    #[test]
+    fn only_screens_that_go_online_wait_for_my_signet() {
+        use crate::keeps::JoinTarget;
+        use crate::ui::screens::{home::HomeScreen, join::JoinScreen, lobby::LobbyScreen, multiplayer::MultiplayerScreen, nearby::NearbyScreen};
+        let (e, dir) = engine("gate", Box::new(HomeScreen::new()));
+        let opens = |next: Box<dyn Screen>| gate_online(e.svc.account.as_ref(), next).name();
+        for next in [JoinScreen::new(), JoinScreen::with_code("KWTQPM"), JoinScreen::rejoining([1; 32], [2; 32]), JoinScreen::with_target(JoinTarget::Invite { host_key: [1; 32], secret: [2; 32] })] {
+            assert_eq!(opens(Box::new(next)), "play_online");
+        }
+        assert_eq!(opens(Box::new(LobbyScreen::open_host())), "play_online");
+        assert_eq!(opens(Box::new(HomeScreen::new())), "home");
+        assert_eq!(opens(Box::new(MultiplayerScreen::new())), "multiplayer");
+        assert_eq!(opens(Box::new(NearbyScreen::new())), "nearby");
+        assert_eq!(opens(Box::new(LobbyScreen::new())), "lobby");
+        assert_eq!(opens(Box::new(JoinScreen::with_target(JoinTarget::BadInvite))), "join");
+        let nearby = crate::online::OnlineSession::offline_host("Rider", 0, Default::default(), "KWTQPM");
+        assert_eq!(opens(Box::new(JoinScreen::connecting(nearby, "Mo's race"))), "join");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The persona's name is shown while online play is approved; the typed one
+    /// is kept underneath, and is back the moment it is not.
+    #[test]
+    fn the_persona_name_never_replaces_the_typed_one() {
+        let (mut e, dir) = engine("name", Box::new(SettingsScreen::new()));
+        e.svc.profile.name = "Ostrich Ada".into();
+        run(&mut e, 2);
+        assert_eq!(e.svc.profile.shown_name(), "Ostrich Ada");
+        e.svc.account = Some(crate::account::tests::approved_account(&dir, "Test racer"));
+        run(&mut e, 2);
+        assert_eq!((e.svc.profile.shown_name(), e.svc.profile.name.as_str()), ("Test racer", "Ostrich Ada"));
+        e.on_background();
+        let saved = Profile::load(&dir);
+        assert_eq!((saved.shown_name(), &saved.persona), ("Ostrich Ada", &None), "the persona's name is not written to the profile");
+        crate::account::tests::sign_out(e.svc.account.as_mut().unwrap());
+        run(&mut e, 2);
+        assert_eq!(e.svc.profile.shown_name(), "Ostrich Ada");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

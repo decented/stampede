@@ -302,6 +302,10 @@ impl HostTransport for LoopbackHost {
         g.peers.get(&peer).map(|p| 2 * p.cfg.latency_ms)
     }
 
+    fn guest(&self, _: PeerKey) -> bool {
+        false
+    }
+
     fn shutdown(&mut self) {
         let Ok(mut g) = self.inner.lock() else { return };
         g.host_gone = true;
@@ -503,6 +507,10 @@ impl HostTransport for MuxHostTransport {
         } else {
             self.remote.rtt_ms(peer)
         }
+    }
+
+    fn guest(&self, peer: PeerKey) -> bool {
+        peer < LOCAL_PEER_BASE && self.remote.guest(peer)
     }
 
     fn shutdown(&mut self) {

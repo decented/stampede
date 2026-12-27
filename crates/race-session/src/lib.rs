@@ -45,8 +45,8 @@ pub use local::LocalRace;
 pub use invite::{format_invite_link, parse_invite_link};
 #[cfg(feature = "native")]
 pub use net::{
-    browse_nearby, host_room, join_code, join_invite, join_nearby, load_identity, net_config, Admission, InviteId, JoinInfo,
-    QuicClient, QuicHost, APP_TAG, INVITE_NOT_ADMITTED, INVITE_NO_ANSWER,
+    browse_nearby, host_room, host_virtual_room, join_code, join_invite, join_nearby, join_virtual, load_identity, net_config, Admission, InviteId, JoinInfo,
+    QuicClient, QuicHost, APP_TAG, SIGN_IN_TO_JOIN, INVITE_NOT_ADMITTED, INVITE_NO_ANSWER,
 };
 pub use proto::{BattleNet, BattleSetup, KeepPass, LobbyView, ResultRow, ResultsView, SeatView, PROTO_VERSION};
 pub use transport::{
