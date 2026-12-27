@@ -141,6 +141,11 @@ links than all these need together, so silent ones never keep a real player out.
 doors count silent peers the same way (`waiting::Waiting`, above); Bluetooth only adds
 the limit of four, as a radio carries few links.
 
+**A full lobby.** A shut door tells a joiner that the race has started, so a lobby with
+every seat taken says so first (`HostTransport::set_lobby_full`). The Bluetooth door then
+stays open, and so does the network one while anyone is on Bluetooth, as it has a place
+left. Whoever comes says hello and is told "lobby full". Both shut when the race starts.
+
 **What a joiner learns.** Before a yes: the radio room id. The welcome is signed by a
 key made for that opening of the door (`virtual_door_key`), carries no approval, and
 names the room by its id. Withholding the approval alone would still show the host's

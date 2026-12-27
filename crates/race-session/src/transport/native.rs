@@ -77,6 +77,8 @@ struct HubInner {
     to_host: Vec<Pending<HostNetEvent>>,
     peers: HashMap<PeerKey, PeerLink>,
     host_open: bool,
+    /// See [`HostTransport::set_lobby_full`].
+    lobby_full: bool,
     host_gone: bool,
     lossy_sent: u64,
     lossy_dropped: u64,
@@ -157,6 +159,7 @@ impl LoopbackHub {
                 to_host: Vec::new(),
                 peers: HashMap::new(),
                 host_open: true,
+                lobby_full: false,
                 host_gone: false,
                 lossy_sent: 0,
                 lossy_dropped: 0,
@@ -194,7 +197,9 @@ impl LoopbackHub {
                 open: true,
             },
         );
-        if g.host_gone || !g.host_open {
+        // As in a real room, the Bluetooth door of a full lobby still answers.
+        let hears = g.host_open || (g.lobby_full && path == LinkPath::Bluetooth);
+        if g.host_gone || !hears {
             let at = now + 2 * cfg.latency_ms as u64;
             let reason = if g.host_gone {
                 "no host"
@@ -296,6 +301,12 @@ impl HostTransport for LoopbackHost {
 
     fn set_open_keeping_token(&mut self, open: bool) {
         self.set_open(open);
+    }
+
+    fn set_lobby_full(&mut self, full: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.lobby_full = full;
+        }
     }
 
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
@@ -505,6 +516,14 @@ impl HostTransport for MuxHostTransport {
 
     fn set_open_keeping_token(&mut self, open: bool) {
         self.remote.set_open_keeping_token(open);
+    }
+
+    fn set_lobby_full(&mut self, full: bool) {
+        self.remote.set_lobby_full(full);
+    }
+
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        self.remote.silent_peers()
     }
 
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {

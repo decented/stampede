@@ -296,6 +296,10 @@ pub struct HostAuthority {
     /// state, in no checkpoint: a room with any cannot be armed.
     #[serde(skip)]
     pending: Vec<PendingJoiner>,
+    /// Whether the transport was last told that the lobby is full. Link
+    /// state, in no checkpoint.
+    #[serde(skip)]
+    told_full: bool,
 }
 
 impl HostAuthority {
@@ -335,6 +339,7 @@ impl HostAuthority {
             own_guest: false,
             guest_seats: Vec::new(),
             pending: Vec::new(),
+            told_full: false,
         }
     }
 
@@ -1447,6 +1452,12 @@ impl HostAuthority {
         }
         self.send_snapshots();
         let open = self.phase == HostPhase::Lobby && self.humans.len() < MAX_SEATS;
+        let full = self.phase == HostPhase::Lobby && !open;
+        // Before the door would shut, and only after it has opened again.
+        if full && !self.told_full {
+            self.told_full = true;
+            self.transport.set_lobby_full(true);
+        }
         if self.open != Some(open) {
             self.open = Some(open);
             // In a failed switch's rejoin window the lobby keeps the token
@@ -1461,6 +1472,10 @@ impl HostAuthority {
                 self.lan_token_held_until = None;
                 self.transport.set_open(open);
             }
+        }
+        if self.told_full && !full {
+            self.told_full = false;
+            self.transport.set_lobby_full(false);
         }
     }
 

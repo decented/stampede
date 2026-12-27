@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use decented_net::{Identity, LanRoom, NetConfig, VirtualLink, VirtualLinkSender};
 use race_core::{bot_input, BotLevel, Input, RacePhase, TrackId};
 use race_session::host::{HOST_NO_ANSWER, HOST_SAID_NO};
-use race_session::proto::{encode, ToClient, ToHost, PROTO_VERSION};
-use race_session::transport::LoopbackClient;
+use race_session::proto::{encode, ToClient, ToHost, MAX_SEATS, PROTO_VERSION};
+use race_session::transport::{LoopbackClient, MuxHostTransport};
 use race_session::{
     host_room, host_virtual_room, is_bluetooth_peer, join_nearby, join_virtual, migration, BluetoothStatus,
     ClientNetEvent, ClientPhase, ClientSession, ClientStats, ClientTransport, HostAuthority, HostConfig, HostLink, HostNetEvent, HostPhase,
@@ -80,7 +80,9 @@ impl Room {
         let mut lan = host_room(&net, &id, "Rosa's race");
         lan.set_nearby_guests(true);
         let link = HostLink::new(lan);
-        let mut host = HostAuthority::new_headless(Box::new(link.clone()), cfg_);
+        // Behind the same wrapper as in the app, so nothing it fails to pass on goes unseen.
+        let own = LoopbackHub::new(LoopClock::real(), 1).host();
+        let mut host = HostAuthority::new_headless(Box::new(MuxHostTransport::new(own, Box::new(link.clone()))), cfg_);
         host.set_own_guest(id.attestation().is_none());
         let mut room = Room { radio: open_door(&link, &net, &id), net, id, link, host, start: Instant::now() };
         room.pump(&mut [], "the room opens", |r, _| r.link.with_lan(|l| l.is_ready()));
@@ -259,6 +261,49 @@ fn a_guest_is_accepted_or_declined_over_the_real_link() {
     let peer = room.waiting();
     assert!(room.host.accept_pending(peer));
     room.pump(&mut [&mut b], "the guest is in", |_, c| in_lobby(c[0]));
+}
+
+/// Every seat taken, with players at both doors: whoever comes next, by either
+/// door, reads that the room is full. Not that the race has started, which is
+/// what a shut door says. When someone leaves there is a place again.
+#[test]
+fn a_full_room_says_it_is_full_at_both_doors() {
+    let mut room = Room::lobby(approved());
+    let mut blue = [room.bluetooth(&Identity::ephemeral(), "B0"), room.bluetooth(&Identity::ephemeral(), "B1")];
+    let [a, b] = &mut blue;
+    room.pump(&mut [a, b], "both wait", |r, _| r.host.pending_joiners().len() == 2);
+    for p in room.host.pending_joiners().to_vec() {
+        assert!(room.host.accept_pending(p.peer));
+    }
+    let mut wifi: Vec<ClientSession> = Vec::new();
+    fn all<'a>(blue: &'a mut [ClientSession; 2], wifi: &'a mut [ClientSession], late: &'a mut [ClientSession]) -> Vec<&'a mut ClientSession> {
+        blue.iter_mut().chain(wifi).chain(late).collect()
+    }
+    for seated in 3..=MAX_SEATS {
+        wifi.push(room.wifi(&Identity::ephemeral(), "Wifi"));
+        room.pump(&mut all(&mut blue, &mut wifi, &mut []), "a seat", |r, _| r.host.human_count() == seated);
+    }
+    let full = ClientPhase::Closed("lobby full".into());
+    // Twice: being turned away does not shut the door.
+    for _ in 0..2 {
+        let mut late = [room.bluetooth(&Identity::ephemeral(), "Late"), room.wifi(&Identity::ephemeral(), "Late")];
+        room.pump(&mut all(&mut blue, &mut wifi, &mut late), "both are told", |_, c| c[MAX_SEATS..].iter().all(|c| c.phase().is_dead()));
+        assert_eq!(late.each_ref().map(|c| c.phase().clone()), [full.clone(), full.clone()]);
+    }
+    assert_eq!(room.host.human_count(), MAX_SEATS);
+    wifi.pop().unwrap().leave();
+    room.pump(&mut all(&mut blue, &mut wifi, &mut []), "a place", |r, _| r.host.human_count() == MAX_SEATS - 1);
+    wifi.push(room.wifi(&Identity::ephemeral(), "Next"));
+    room.pump(&mut all(&mut blue, &mut wifi, &mut []), "full again", |r, _| r.host.human_count() == MAX_SEATS);
+    // Once the race runs, that is what they are told.
+    let now = room.now();
+    assert!(room.host.start_race(now));
+    room.pump(&mut all(&mut blue, &mut wifi, &mut []), "the race", |r, _| !r.link.with_lan(|l| l.handle().unwrap().is_open()));
+    let mut late = [room.bluetooth(&Identity::ephemeral(), "Late"), room.wifi(&Identity::ephemeral(), "Late")];
+    room.pump(&mut all(&mut blue, &mut wifi, &mut late), "both are told", |_, c| c[MAX_SEATS..].iter().all(|c| c.phase().is_dead()));
+    for c in &late {
+        assert!(matches!(c.phase(), ClientPhase::Failed(why) if why.starts_with("That game has already started.")), "{:?}", c.phase());
+    }
 }
 
 /// Everything the host's first words give away: a one-time key and the radio id.

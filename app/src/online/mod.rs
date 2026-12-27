@@ -99,6 +99,12 @@ impl HostTransport for SharedHost {
     fn set_open_keeping_token(&mut self, open: bool) {
         self.0.set_open_keeping_token(open);
     }
+    fn set_lobby_full(&mut self, full: bool) {
+        self.0.set_lobby_full(full);
+    }
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        self.0.silent_peers()
+    }
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
         self.0.rtt_ms(peer)
     }

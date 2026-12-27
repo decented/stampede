@@ -362,6 +362,70 @@ fn radio_trouble_is_said_plainly_and_tried_again_only_on_a_tap() {
     assert!(!door_on(&p) && !Profile::load(&p.dir()).bluetooth_host);
 }
 
+/// Every seat taken by players on Wi-Fi: someone who asks by Bluetooth reads
+/// that the room is full, not that the race has started.
+#[test]
+fn asking_to_join_a_full_room_by_bluetooth_says_it_is_full() {
+    let _turn = lan_cfg();
+    let air = FakeAir::new();
+    let (mut host, _) = hosting(host_on_nearby("Hosta"), &air);
+    let room = listed(&mut host);
+    let net = race_session::net_config(host.dir());
+    let mut wifi: Vec<race_session::ClientSession> = Vec::new();
+    let start = Instant::now();
+    let step = |host: &mut Own, wifi: &mut Vec<race_session::ClientSession>| {
+        host.frame();
+        let now = start.elapsed().as_millis() as u64;
+        wifi.iter_mut().for_each(|c| c.update(now, race_core::Input::default()));
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for seated in 2..=race_session::proto::MAX_SEATS {
+        let link = race_session::join_nearby(&net, &Identity::ephemeral(), &room);
+        wifi.push(race_session::ClientSession::new(Box::new(link), "Wifi", 0));
+        while humans(&host) < seated {
+            step(&mut host, &mut wifi);
+            assert!(start.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "{seated} never seated");
+        }
+    }
+    let (mut late, _) = phone(host_on_nearby("Late"), &air);
+    late.run(60);
+    late.tap("Look");
+    until(&mut [&mut late], "the game is listed", |p| p[0].shows("Ask"));
+    late.tap("Ask");
+    let asked = Instant::now();
+    while !late.shows("Room full. Ask the host to make space, or start your own game.") {
+        step(&mut host, &mut wifi);
+        late.frame();
+        assert!(asked.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "never told: {:?}", late.seen().into_iter().map(|(t, _)| t).collect::<Vec<_>>());
+    }
+    assert_eq!((waiting(&host), humans(&host)), (0, race_session::proto::MAX_SEATS));
+}
+
+/// Bluetooth goes off: a phone that has linked and not asked yet goes at once,
+/// so nobody's card comes up after that.
+#[test]
+fn turning_bluetooth_off_takes_a_phone_that_has_only_linked() {
+    let _turn = lan_cfg();
+    let air = FakeAir::new();
+    let (mut host, _) = hosting(host_on_nearby("Hosta"), &air);
+    host.run(30);
+    let ear = FakeBle::new(air.clone());
+    ear.start_scan().unwrap();
+    let link = ear.connect(&ear.seen()[0].device_id).unwrap();
+    let mut silent = race_session::join_virtual(&race_session::net_config(host.dir()), &Identity::ephemeral(), link);
+    let links = |p: &Own| p.phone.slot().with(|s| s.link.as_ref().unwrap().0.bluetooth_links()).unwrap();
+    until(&mut [&mut host], "it is linked", |p| links(p[0]) == 1);
+    host.tap("Turn off");
+    let off = Instant::now();
+    while links(&host) > 0 {
+        assert!(off.elapsed() < Duration::from_secs(1), "it only ran out of time");
+        host.frame();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    until(&mut [&mut host], "it is told", |_| matches!(silent.poll(), Some(ClientNetEvent::Disconnected { .. })));
+    assert_eq!(waiting(&host), 0);
+}
+
 /// A game that can't be reached is said to be so, and the search goes on.
 #[test]
 fn a_failed_connection_leaves_the_player_on_nearby_and_looking() {

@@ -137,6 +137,12 @@ pub trait HostTransport: Send {
     /// handed to can come back (see `HostAuthority::hold_lan_token_for`).
     /// Required, so a wrapper cannot silently fall back to rotation.
     fn set_open_keeping_token(&mut self, open: bool);
+    /// Whether a lobby is closed only because every seat is taken. A transport
+    /// that can still hear a newcomer then keeps listening, so the host can say
+    /// that the room is full. The others need do nothing: they are closed.
+    fn set_lobby_full(&mut self, full: bool) {
+        let _ = full;
+    }
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32>;
     /// Whether this peer was seated without a My Signet approval (a guest from
     /// nearby). Required, so a wrapper cannot hide one: guests are shown as

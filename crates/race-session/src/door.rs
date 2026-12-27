@@ -75,6 +75,10 @@ struct Inner<L> {
     locked: bool,
     /// Everyone connected through any Bluetooth door.
     bt_peers: HashSet<PeerKey>,
+    /// What the room last asked for (see [`HostTransport::set_open`]).
+    open: bool,
+    /// The lobby is closed only because every seat is taken.
+    full: bool,
 }
 
 /// Both doors of a hosted room as one transport. Clones share the room.
@@ -96,6 +100,8 @@ impl<L: HostTransport> HostLink<L> {
             failed: None,
             locked: false,
             bt_peers: HashSet::new(),
+            open: true,
+            full: false,
         })))
     }
 
@@ -205,6 +211,14 @@ impl<L> Inner<L> {
         } else {
             shut_quietly(old.host);
         }
+    }
+
+    /// Whether the network door stays open in a full lobby. With players at
+    /// the Bluetooth door the network one still has places, and shut it would
+    /// say that the race has started. Without them it is full itself, and says
+    /// so in its own way ([`QuicHost`]).
+    fn lan_listens(&self) -> bool {
+        self.full && !self.bt_peers.is_empty()
     }
 
     fn has_peers(&self, gen: u32) -> bool {
@@ -365,17 +379,41 @@ impl<L: HostTransport> HostTransport for HostLink<L> {
 
     fn set_open(&mut self, open: bool) {
         let mut g = self.lock();
-        g.lan.set_open(open);
+        let g = &mut *g;
+        g.open = open;
+        if open || !g.lan_listens() {
+            g.lan.set_open(open);
+        }
         // Only the open door follows the room: a closed one stays closed.
         if let Some(door) = g.bt.as_mut() {
-            door.host.set_open(open);
+            door.host.set_open(open || g.full);
         }
     }
     fn set_open_keeping_token(&mut self, open: bool) {
         let mut g = self.lock();
-        g.lan.set_open_keeping_token(open);
+        let g = &mut *g;
+        g.open = open;
+        if open || !g.lan_listens() {
+            g.lan.set_open_keeping_token(open);
+        }
         if let Some(door) = g.bt.as_mut() {
-            door.host.set_open_keeping_token(open);
+            door.host.set_open_keeping_token(open || g.full);
+        }
+    }
+    /// A joiner who gets in while the lobby is full is told so by the
+    /// authority, in answer to their hello. They get no seat.
+    fn set_lobby_full(&mut self, full: bool) {
+        let mut g = self.lock();
+        let g = &mut *g;
+        g.full = full;
+        if g.open {
+            return;
+        }
+        if !full || g.lan_listens() {
+            g.lan.set_open(full);
+        }
+        if let Some(door) = g.bt.as_mut() {
+            door.host.set_open(full);
         }
     }
 
@@ -554,6 +592,38 @@ mod tests {
         assert_eq!(link.poll(), Some(HostNetEvent::Left { peer: b }));
         assert_eq!((link.poll(), link.bluetooth_links()), (None, 1));
         assert!(link.lock().draining.is_empty(), "the old door goes with its last player");
+    }
+
+    /// A lobby with every seat taken still hears whoever comes, so that it can
+    /// say it is full. A race does not.
+    #[test]
+    fn a_full_lobby_still_listens_and_a_race_does_not() {
+        let hears = |hub: &LoopbackHub| !matches!(hub.connect(LoopbackConfig::PERFECT).poll(), Some(ClientNetEvent::Failed(_)));
+        let (lan, mut link) = room();
+        let (bt, _) = open(&link);
+        // Everyone is on the network: that door is full by itself.
+        link.set_lobby_full(true);
+        link.set_open(false);
+        assert_eq!((hears(&lan), hears(&bt)), (false, true));
+        while link.poll().is_some() {}
+        let _blue = bt.connect(LoopbackConfig::PERFECT);
+        first(&mut link);
+        // Someone is on Bluetooth, so the network door has a place to spare.
+        assert_eq!(link.bluetooth_links(), 1);
+        link.set_open(true);
+        link.set_lobby_full(true);
+        link.set_open(false);
+        assert_eq!((hears(&lan), hears(&bt)), (true, true));
+        // The race starts. The room was closed already, so this alone says it.
+        link.set_lobby_full(false);
+        assert_eq!((hears(&lan), hears(&bt)), (false, false));
+        // Back in the lobby with everyone still here.
+        link.set_lobby_full(true);
+        assert_eq!((hears(&lan), hears(&bt)), (true, true));
+        // Someone leaves: open as usual.
+        link.set_open(true);
+        link.set_lobby_full(false);
+        assert_eq!((hears(&lan), hears(&bt)), (true, true));
     }
 
     #[test]
