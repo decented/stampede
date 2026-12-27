@@ -179,8 +179,10 @@ pub(super) fn track_card(ui: &mut egui::Ui, rect: Rect, track: &CustomTrack, sel
     let map = Rect::from_min_max(rect.min + vec2(12.0, 12.0), pos2(rect.left() + rect.width() * 0.4, rect.bottom() - 12.0));
     draw_outline(&p, map, &track.points_m(), theme::SAND);
     let tx = map.right() + 10.0;
-    let name_size = art::fit_size(&p, &track.name, theme::title, 20.0, rect.right() - tx - 10.0);
-    p.text(pos2(tx, rect.top() + 23.0), Align2::LEFT_CENTER, &track.name, theme::title(name_size), theme::TEXT);
+    // A saved track may be someone else's, and so its name.
+    let name = race_session::proto::shown_name(&track.name);
+    let name_size = art::fit_size(&p, &name, theme::title, 20.0, rect.right() - tx - 10.0);
+    p.text(pos2(tx, rect.top() + 23.0), Align2::LEFT_CENTER, &name, theme::title(name_size), theme::TEXT);
     p.text(pos2(tx, rect.center().y + 4.0), Align2::LEFT_CENTER, format!("{} laps · {} m wide", track.laps, track.width_dm / 10), theme::ui_medium(11.0), theme::TEXT_DIM);
     let text = best.map(|t| format!("Best {}", common::fmt_time(t))).unwrap_or_else(|| "No time yet".into());
     p.text(pos2(tx, rect.bottom() - 17.0), Align2::LEFT_CENTER, text, theme::ui_bold(11.0), theme::GOLD);

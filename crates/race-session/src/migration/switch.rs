@@ -233,7 +233,7 @@ impl HostSwitch {
             .map(|h| RosterHuman {
                 player: u64::from(h.id) + 1,
                 peer: h.peer,
-                name: h.name.clone(),
+                name: crate::proto::shown_name(&h.name),
                 left: false,
                 straggler: false,
             })

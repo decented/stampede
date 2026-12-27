@@ -41,7 +41,9 @@ fn build(id: TrackId) -> TrackInfo {
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let outline = pts.iter().map(|&(x, y)| vec2((x - cx) / ext, (y - cy) / ext)).collect();
     let th = &track.theme;
-    TrackInfo { id, name: track.name.clone(), length: track.length, outline, sky_top: from_f3(th.sky_top), sky_horizon: from_f3(th.sky_horizon), ground: from_f3(th.ground), road: from_f3(th.road), night: th.night }
+    // A custom track, and so its name, may be someone else's.
+    let name = if id == TrackId::Custom { race_session::proto::shown_name(&track.name) } else { track.name.clone() };
+    TrackInfo { id, name, length: track.length, outline, sky_top: from_f3(th.sky_top), sky_horizon: from_f3(th.sky_horizon), ground: from_f3(th.ground), road: from_f3(th.road), night: th.night }
 }
 
 /// The (cached) info for a track. The first call per track builds its terrain.
