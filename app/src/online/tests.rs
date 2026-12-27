@@ -1265,12 +1265,8 @@ fn armed_room_config() -> HostConfig {
     }
 }
 
-/// A host phone's session on `handle`, pumped until its room is open.
-fn open_room(cfg: &NetConfig, id: Identity, handle: decented_net::HostHandle) -> OnlineSession {
-    open_room_on(cfg, id, QuicHost::new(handle))
-}
-
-fn open_room_on(cfg: &NetConfig, id: Identity, quic: QuicHost) -> OnlineSession {
+/// A host phone's session on `quic`, pumped until its room is open.
+fn open_room(cfg: &NetConfig, id: Identity, quic: QuicHost) -> OnlineSession {
     let mut host = OnlineSession::network_host(
         cfg.clone(),
         id,
@@ -1406,14 +1402,7 @@ pub(crate) fn armed_room(
 ) {
     let cfg = lan_cfg();
     let id = approved();
-    let room = decented_net::host(
-        &cfg,
-        &id,
-        RoomInfo {
-            name: "Armed".into(),
-            max_players: 8,
-        },
-    );
+    let room = race_session::host_room(&cfg, &id, "Armed");
     let host = open_room(&cfg, id, room);
     let (addr, token, code) = dial_info(&host);
     let join = |name: &str, character: u8| {
@@ -1465,6 +1454,20 @@ pub(crate) fn armed_room(
     assert!(phones[0].room_ready(), "the room status survives the pin");
 
     (phones, cfg, addr, token, code)
+}
+
+/// Players of a protected room dial in again without a hello, as the session
+/// already knows them. The door must not take them for silent strangers.
+#[test]
+fn an_armed_room_keeps_its_players_past_the_hello_limit() {
+    let (mut phones, ..) = armed_room(&mut Seen::default());
+    let t = Instant::now();
+    run_until(&mut phones, &[true; 3], 20, "a while armed", |p| {
+        assert!(p.iter().all(|x| x.dead_reason().is_none()));
+        t.elapsed() > race_session::waiting::HELLO.limit + Duration::from_secs(4)
+    });
+    run_until(&mut phones, &[true; 3], 10, "still armed", |p| p.iter().all(|x| is_armed(&x.migration_state())));
+    assert_eq!(phones[0].authority().unwrap().human_count(), 3);
 }
 
 /// The app-level takeover: a phone host, the standby phone and a client
@@ -1669,7 +1672,7 @@ fn an_online_code_room_refuses_arming_with_a_visible_reason() {
         },
         Some(Box::new(decented_net::relay::FakeRelayHub::new().client())),
     );
-    let mut host = open_room(&cfg, id, handle);
+    let mut host = open_room(&cfg, id, QuicHost::new(handle));
     host.choose_backup(0);
     assert!(
         matches!(host.migration_state(), MigrationState::Refused { reason } if reason.contains("online code")),
@@ -1698,7 +1701,7 @@ fn a_room_with_a_bluetooth_player_refuses_arming_with_a_visible_reason() {
         },
         rx,
     );
-    let mut host = open_room_on(&cfg, id, QuicHost::over_radio(room));
+    let mut host = open_room(&cfg, id, QuicHost::over_radio(room));
     let (joiner, host_end) = decented_net::virtual_pair("BLE", "host", 256);
     radio.try_send(host_end).expect("the host takes the link");
     let guest_id = approved();
@@ -2177,14 +2180,7 @@ fn the_standby_players_leave_keeps_the_standby_and_a_seatless_takeover_resumes_s
 fn a_standby_whose_own_redial_fails_after_the_pin_keeps_the_room_armed_and_takes_over() {
     let cfg = lan_cfg();
     let id = approved();
-    let room = decented_net::host(
-        &cfg,
-        &id,
-        RoomInfo {
-            name: "Redial".into(),
-            max_players: 8,
-        },
-    );
+    let room = race_session::host_room(&cfg, &id, "Redial");
     let host = open_room(&cfg, id, room);
     let (addr, token, code) = dial_info(&host);
     let join = |name: &str, character: u8| {
@@ -2309,14 +2305,7 @@ fn a_standby_whose_own_redial_fails_after_the_pin_keeps_the_room_armed_and_takes
 fn a_standby_whose_watch_is_stale_when_its_redial_fails_holds_and_is_kept() {
     let cfg = lan_cfg();
     let id = approved();
-    let room = decented_net::host(
-        &cfg,
-        &id,
-        RoomInfo {
-            name: "Redial".into(),
-            max_players: 8,
-        },
-    );
+    let room = race_session::host_room(&cfg, &id, "Redial");
     let host = open_room(&cfg, id, room);
     let (addr, token, code) = dial_info(&host);
     let join = |name: &str, character: u8| {
@@ -2583,14 +2572,7 @@ fn a_latched_background_standby_is_torn_down() {
 fn a_client_whose_redial_fails_rejoins_the_unarmed_lobby_and_cannot_arm_again() {
     let cfg = lan_cfg();
     let id = approved();
-    let room = decented_net::host(
-        &cfg,
-        &id,
-        RoomInfo {
-            name: "Redial".into(),
-            max_players: 8,
-        },
-    );
+    let room = race_session::host_room(&cfg, &id, "Redial");
     let host = open_room(&cfg, id, room);
     let (addr, token, code) = dial_info(&host);
     let join = |name: &str, character: u8| {
@@ -2789,14 +2771,7 @@ fn consent_from(yes: bool, in_garage: bool) -> (MigrationState, MigrationState, 
     use crate::ui::screens::migration;
     let cfg = lan_cfg();
     let id = approved();
-    let room = decented_net::host(
-        &cfg,
-        &id,
-        RoomInfo {
-            name: "Consent".into(),
-            max_players: 8,
-        },
-    );
+    let room = race_session::host_room(&cfg, &id, "Consent");
     let host = open_room(&cfg, id, room);
     let (addr, token, code) = dial_info(&host);
     let join = |name: &str, character: u8| {
@@ -2984,7 +2959,7 @@ fn protect_on_an_online_code_room_reopens_it_nearby_only_and_arms_it() {
         },
         Some(Box::new(decented_net::relay::FakeRelayHub::new().client())),
     );
-    let mut room = open_room(&online, id, handle);
+    let mut room = open_room(&online, id, QuicHost::new(handle));
     assert!(room.set_laps(2));
     let mut host = Phone::new("protect-online");
     host.open_lobby(room);

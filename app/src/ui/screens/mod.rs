@@ -554,9 +554,10 @@ impl Router {
                     while self.stack.len() > 1 && self.stack.last().is_some_and(|s| s.uses_online()) {
                         self.stack.pop();
                     }
-                    // Only a room that has gone was left: never stay on it.
-                    if self.stack.last().is_some_and(|s| s.uses_online()) {
-                        self.stack = vec![Box::new(home::HomeScreen::new())];
+                    // Only an online screen left (the app was opened on one): it
+                    // has no session to show any more.
+                    if self.top().uses_online() {
+                        self.stack = vec![Box::new(multiplayer::MultiplayerScreen::new())];
                     }
                 }
             }
@@ -637,6 +638,27 @@ mod tests {
         r.apply(Transition::Replace(Box::new(Named("e"))));
         settle(&mut r);
         assert_eq!(r.names(), ["e"]);
+    }
+
+    #[test]
+    fn leaving_an_online_screen_never_stays_on_it() {
+        struct Online;
+        impl Screen for Online {
+            fn name(&self) -> &'static str { "lobby" }
+            fn uses_online(&self) -> bool { true }
+        }
+        let mut r = Router::new(Box::new(Online));
+        r.apply(Transition::PopTo("multiplayer"));
+        settle(&mut r);
+        assert_eq!(r.names(), ["multiplayer"], "opened on it");
+        let mut r = Router::new(Box::new(Named("menu")));
+        for _ in 0..2 {
+            r.apply(Transition::Push(Box::new(Online)));
+            settle(&mut r);
+        }
+        r.apply(Transition::PopTo("multiplayer"));
+        settle(&mut r);
+        assert_eq!(r.names(), ["menu"], "the first other screen");
     }
 
     #[test]

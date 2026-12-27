@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::client::{interp_target_ms, snapshot_gap_ticks, INTERP_DELAY_MAX_MS, INTERP_DELAY_MS, SNAPSHOT_GAP_MS};
-use crate::host::{BLUETOOTH_FULL, HELLO_MS, HOST_NO_ANSWER, HOST_SAID_NO, MAX_SILENT, MAX_BLUETOOTH_PLAYERS, MAX_PENDING, PENDING_MS, TOO_MANY_WAITING};
+use crate::host::{BLUETOOTH_FULL, HOST_NO_ANSWER, HOST_SAID_NO, MAX_BLUETOOTH_PLAYERS, MAX_PENDING, PENDING_MS, TOO_MANY_WAITING};
 use crate::proto::{encode, LossyToHost, ToHost, PROTO_VERSION};
 use crate::transport::{is_bluetooth_peer, ClientNetEvent, ClientTransport, LoopbackClient, PeerKey};
 
@@ -171,44 +171,6 @@ fn a_waiting_peers_messages_do_nothing() {
     assert!(net.waiting().is_empty());
 }
 
-/// Links that never say hello are let go, not banned, and never keep out
-/// anyone real nor disturb whoever is in.
-#[test]
-fn silent_links_are_dropped_and_never_hold_the_door() {
-    let gone = |c: &mut LoopbackClient| {
-        std::iter::from_fn(|| c.poll()).any(|ev| matches!(ev, ClientNetEvent::Disconnected { .. }))
-    };
-    let mut net = lobby();
-    let seated = net.join_bluetooth("In", Pilot::Idle);
-    net.accept_until(2);
-    let mut quiet: Vec<_> = (0..MAX_SILENT).map(|_| net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth)).collect();
-    // Talking without saying hello is no better.
-    quiet[0].send_reliable(encode(&ToHost::SetReady(true)));
-    net.run_for(50, HELLO_MS - 1000);
-    assert!(!quiet.iter_mut().any(gone));
-    // One more link than we put up with: the oldest goes at once.
-    let mut extra = net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth);
-    net.run_for(5, 50);
-    assert!(gone(&mut quiet[0]) && !quiet[1..].iter_mut().any(gone));
-    // A real player is asked about all the same.
-    let real = net.join_bluetooth("Real", Pilot::Idle);
-    assert!(net.run_until(5, 1000, |n| *n.phase(real) == ClientPhase::Waiting));
-    net.run_for(50, 2000);
-    assert!(quiet[1..].iter_mut().all(gone), "ten seconds are up");
-    assert!(!gone(&mut extra));
-    net.run_for(50, HELLO_MS);
-    assert!(gone(&mut extra));
-    assert_eq!((net.phase(seated), net.phase(real)), (&ClientPhase::Lobby, &ClientPhase::Waiting));
-    // A burst of links does not push out one that is about to ask.
-    let mut slow = net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth);
-    let _burst: Vec<_> = (0..2 * MAX_SILENT).map(|_| net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth)).collect();
-    net.run_for(5, 1000);
-    slow.send_reliable(encode(&ToHost::Hello { proto: PROTO_VERSION, name: "Slow".into(), character: 1 }));
-    net.run_for(50, 3000);
-    assert_eq!(net.host.pending_joiners().len(), 2);
-    assert!(!gone(&mut slow));
-}
-
 /// A full race says it is full, to a new joiner and to one who was waiting,
 /// and a crowd of silent links does not change what either is told.
 #[test]
@@ -220,7 +182,7 @@ fn a_joiner_of_a_full_race_is_told_it_is_full() {
         net.join(&format!("W{i}"), 1, link(5, 0.0), Pilot::Idle);
     }
     assert!(net.run_until(5, 2000, |n| n.host.human_count() == crate::proto::MAX_SEATS));
-    let _crowd: Vec<_> = (0..2 * MAX_SILENT).map(|_| net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth)).collect();
+    let _crowd: Vec<_> = (0..8).map(|_| net.hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth)).collect();
     let late = net.join_bluetooth("Late", Pilot::Idle);
     assert!(net.run_until(5, 1000, |n| *n.phase(late) == closed("lobby full")));
     // Still waiting, whatever the crowd does, until the host tries to let them in.

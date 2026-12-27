@@ -180,7 +180,8 @@ fn both_doors_lead_to_one_lobby_and_only_bluetooth_asks_the_host() {
 }
 
 /// More silent links than there are seats, over the real door: a real player
-/// still gets through to the host, and the silent ones may come back (no ban).
+/// still gets through to the host, whoever is seated or waiting stays, and the
+/// silent ones may come back (no ban). Talking without a hello is no better.
 #[test]
 fn a_crowd_of_silent_links_does_not_fill_the_door() {
     let mut room = Room::lobby(approved());
@@ -190,6 +191,7 @@ fn a_crowd_of_silent_links_does_not_fill_the_door() {
     room.host.accept_pending(peer);
     let ids: Vec<Identity> = (0..10).map(|_| Identity::ephemeral()).collect();
     let mut silent: Vec<QuicClient> = ids.iter().map(|id| room.dial(id)).collect();
+    let mut talks = false;
     let mut real = room.bluetooth(&Identity::ephemeral(), "Real");
     room.pump(&mut [&mut seated, &mut real], "the real one waits", |_, c| in_lobby(c[0]) && is_waiting(c[1]));
     let t = Instant::now();
@@ -199,18 +201,45 @@ fn a_crowd_of_silent_links_does_not_fill_the_door() {
         room.host.update(room.now());
         seated.update(room.now(), Input::default());
         real.update(room.now(), Input::default());
-        for c in &mut silent {
+        for (i, c) in silent.iter_mut().enumerate() {
             while let Some(ev) = c.poll() {
+                if i == 0 && matches!(ev, ClientNetEvent::Connected { .. }) {
+                    c.send_reliable(encode(&ToHost::SetReady(true)));
+                    talks = true;
+                }
                 gone += usize::from(matches!(ev, ClientNetEvent::Disconnected { .. } | ClientNetEvent::Failed(_)));
             }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(in_lobby(&seated) && is_waiting(&real));
+    assert!(talks && in_lobby(&seated) && is_waiting(&real));
     let peer = room.waiting();
     room.host.decline_pending(peer);
     let mut back = room.bluetooth(&ids[0], "Back");
     room.pump(&mut [&mut seated, &mut back], "one of them asks properly", |_, c| is_waiting(c[1]));
+}
+
+/// Bluetooth goes off: whoever has linked and not asked goes at once, not when
+/// their time is up, and whoever is in stays.
+#[test]
+fn turning_waiting_people_away_takes_the_silent_ones_too() {
+    let mut room = Room::lobby(approved());
+    let mut seated = room.bluetooth(&Identity::ephemeral(), "In");
+    room.pump(&mut [&mut seated], "one waits", |_, c| is_waiting(c[0]));
+    let peer = room.waiting();
+    room.host.accept_pending(peer);
+    let mut silent = room.dial(&Identity::ephemeral());
+    room.pump(&mut [&mut seated], "the silent one is linked", |r, c| in_lobby(c[0]) && r.link.silent_peers().len() == 1);
+    assert!(is_bluetooth_peer(room.link.silent_peers()[0]));
+    room.host.drop_waiting(HOST_NO_ANSWER);
+    let t = Instant::now();
+    while !matches!(silent.poll(), Some(ClientNetEvent::Disconnected { .. })) {
+        assert!(t.elapsed() < Duration::from_millis(1400), "it only ran out of time");
+        room.host.update(room.now());
+        seated.update(room.now(), Input::default());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(in_lobby(&seated));
 }
 
 #[test]

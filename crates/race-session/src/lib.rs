@@ -35,6 +35,8 @@ pub mod proto;
 pub mod transport;
 mod track_transfer;
 pub mod view;
+#[cfg(feature = "native")]
+pub mod waiting;
 
 #[cfg(all(test, feature = "native"))]
 mod tests;

@@ -267,7 +267,7 @@ impl LobbyScreen {
                 let row = Rect::from_min_size(pos2(list.left(), list.top() + i as f32 * (rh + S2) - scroll), vec2(list.width(), rh));
                 if !list.contains_rect(row) { continue; }
                 widgets::well(&p, row, 12.0);
-                p.text(row.left_center() + vec2(16.0, -8.0), Align2::LEFT_CENTER, &track.name, theme::title(20.0), theme::TEXT);
+                p.text(row.left_center() + vec2(16.0, -8.0), Align2::LEFT_CENTER, race_session::proto::shown_name(&track.name), theme::title(20.0), theme::TEXT);
                 p.text(row.left_center() + vec2(16.0, 12.0), Align2::LEFT_CENTER, format!("{} laps", track.laps), theme::ui_medium(11.5), theme::TEXT_DIM);
                 let button = Rect::from_min_size(pos2(row.right() - 116.0, row.top() + 7.0), vec2(108.0, 40.0));
                 if widgets::button(ui, button, &format!("lobby-choose-track-{i}"), &Btn::primary("Choose").size(16.0)).clicked() { picked = Some(i); }
@@ -435,6 +435,8 @@ struct Snap {
     nearby_only: bool,
     /// The seats of players who are not signed in.
     guests: Vec<u8>,
+    /// The host showed this phone no approval, and no seat on show says so.
+    host_unmarked: bool,
     /// The My Signet link, in a room on a Keep (the key its join proved).
     keep_link: Option<String>,
     /// The host's Bluetooth line, on a phone that has Bluetooth games.
@@ -482,7 +484,8 @@ impl Screen for LobbyScreen {
             self.open_host = false;
             match OnlineSession::host(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, dev_host_config()) {
                 Ok(s) => ctx.online.put(s),
-                Err(e) => ctx.say(e),
+                // No room, so nothing for this screen to show.
+                Err(e) => return self.leave(ctx, Some(&e)),
             }
         }
         // A join link while in a room: ask before leaving it.
@@ -601,6 +604,7 @@ impl Screen for LobbyScreen {
             online_code: s.has_online_code(),
             nearby_only: s.nearby_only(),
             guests: s.me().lobby().map(|l| l.seats.iter().filter(|x| s.not_signed_in(x)).map(|x| x.id).collect()).unwrap_or_default(),
+            host_unmarked: s.host_unmarked(),
             keep_link: self.sample_keep.or_else(|| s.keep_key()).and_then(|key| crate::keeps::keep_invite_link(&key)),
             bt: match &self.sample_bt {
                 Some(_) => bluetooth::host_line(&BluetoothStatus::On { room: "1A2B".into() }, radio, true, None),
@@ -618,7 +622,7 @@ impl Screen for LobbyScreen {
             });
             return Transition::None;
         };
-        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, keep_link, bt, asking } = snap;
+        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, host_unmarked, keep_link, bt, asking } = snap;
         let (mig, can_protect) = self.migration_at(&mig, is_host, lobby.is_some(), decented_signet::sharing::now_ms());
         if !can_protect {
             self.protect_sheet = false;
@@ -740,7 +744,7 @@ impl Screen for LobbyScreen {
                 if is_host && !guest_view {
                     host_panel(ui, &p, inner, &code, &room_status, room_ok, nearby_only.then_some(if bt.as_ref().is_some_and(|l| l.on) { migration::NEARBY_JOIN_BLUETOOTH } else { migration::NEARBY_JOIN }), copied, lobby.as_ref(), &mut acts);
                 } else {
-                    guest_panel(ui, &p, inner, lobby.as_ref(), rtt, connecting, downloading, track_error.as_deref(), saved, keep_link.is_some(), &mut acts);
+                    guest_panel(ui, &p, inner, lobby.as_ref(), rtt, connecting, downloading, track_error.as_deref(), saved, keep_link.is_some(), host_unmarked, &mut acts);
                 }
             });
         });
@@ -1064,7 +1068,7 @@ fn settings_rows(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&rac
 }
 
 #[allow(clippy::too_many_arguments)]
-fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_session::LobbyView>, rtt: Option<u32>, connecting: bool, downloading: bool, track_error: Option<&str>, saved: bool, keep: bool, acts: &mut Vec<Act>) {
+fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_session::LobbyView>, rtt: Option<u32>, connecting: bool, downloading: bool, track_error: Option<&str>, saved: bool, keep: bool, host_unmarked: bool, acts: &mut Vec<Act>) {
     let _ = ui;
     let Some(l) = lobby else {
         p.text(inner.center(), Align2::CENTER_CENTER, "Joining...", theme::title(22.0), theme::TEXT_DIM);
@@ -1074,7 +1078,9 @@ fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_
     // On a Keep, a custom track (Save button) or a Battle (an extra row) leaves no room for one more
     // action on the shortest phone: the card and the rows close up a little.
     let squeeze = keep && (l.custom.is_some() || l.battle.is_some());
-    let card = Rect::from_min_size(inner.min, vec2(inner.width(), if squeeze { 108.0 } else { 124.0 }));
+    // One more row closes up the same way.
+    let tight = squeeze || host_unmarked;
+    let card = Rect::from_min_size(inner.min, vec2(inner.width(), if tight { 108.0 } else { 124.0 }));
     if downloading {
         widgets::well(p, card, 14.0);
         let text = track_error.map(|e| format!("Couldn't download the track: {e}")).unwrap_or_else(|| "Downloading track…".into());
@@ -1085,12 +1091,16 @@ fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_
         let info = tracks::info(l.battle.map_or(l.track, |b| b.arena));
         tracks::card(ui, card, "lobby-track", &info, false, None, None, false, 1.0);
     }
-    let (step, last) = if squeeze { (18.0, 20.0) } else { (22.0, 26.0) };
+    let (step, last) = if tight { (18.0, 20.0) } else { (22.0, 26.0) };
     let mut y = card.bottom() + 14.0;
     let line = |y: f32, a: &str, b: &str| {
         p.text(pos2(inner.left() + 2.0, y), Align2::LEFT_CENTER, a, theme::ui_bold(12.0), theme::SAND);
         p.text(pos2(inner.right() - 2.0, y), Align2::RIGHT_CENTER, b, theme::ui_bold(12.5), theme::TEXT);
     };
+    if host_unmarked {
+        line(y, "Host", NOT_SIGNED_IN);
+        y += step;
+    }
     match l.battle {
         Some(b) => {
             line(y, "Mode", "Battle (Feather Frenzy)");

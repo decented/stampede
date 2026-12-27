@@ -17,6 +17,7 @@
 //! the joiner by how it dialled. See [`QuicHost::set_nearby_guests`].
 
 use std::path::Path;
+use std::time::Instant;
 
 pub use decented_net::{Admission, InviteId};
 use decented_net::{
@@ -24,10 +25,11 @@ use decented_net::{
     Identity, JoinStage, LanBrowser, LanRoom, NetConfig, PathKind, PeerId, RoomInfo,
 };
 
-use crate::proto::ToClient;
+use crate::proto::{decode, encode, shown_name, ToClient, ToHost};
 use crate::transport::{
     ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostProof, HostTransport, LinkPath, LinkStats, PeerKey,
 };
+use crate::waiting::{LetGo, Waiting, HELLO, MAX_SILENT};
 
 /// The app tag that namespaces Stampede's room codes, QUIC ALPN and LAN beacon.
 pub const APP_TAG: &str = "stampede";
@@ -48,10 +50,11 @@ pub fn load_identity(data_dir: impl AsRef<Path>) -> Result<Identity, String> {
 
 /// Start hosting a room. The same room is reachable by its room code online
 /// and shows up to Nearby browsers on the LAN. Read the code from
-/// [`QuicHost::code`] once `is_ready()`.
+/// [`QuicHost::code`] once `is_ready()`. Whoever connects and does not ask to
+/// play is let go again (see [`crate::waiting`]).
 pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
     let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: crate::proto::MAX_SEATS as u8 };
-    QuicHost::new(decented_net::host(cfg, id, room))
+    QuicHost { waiting: Some(Waiting::new(places(cfg))), says_full: cfg.host_has_player, ..QuicHost::new(decented_net::host(cfg, id, room)) }
 }
 
 /// Host a room over virtual links (Bluetooth), with no socket of its own. The
@@ -65,14 +68,15 @@ pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
 /// which must be the radio id and never the host's name. The lasting key and
 /// the approval follow in a [`HostProof`] once the joiner is let in.
 pub fn host_virtual_room(cfg: &NetConfig, id: &Identity, room_name: &str, links: decented_net::VirtualLinkReceiver) -> QuicHost {
-    // More links than seats: silent and waiting peers (the authority limits
-    // both) never fill the door against someone who may still be let in.
-    let links_max = (crate::proto::MAX_SEATS + crate::host::MAX_PENDING + 4 * crate::host::MAX_SILENT) as u8;
+    // More links than seats: silent and waiting peers (both are
+    // limited) never fill the door against someone who may still be let in.
+    let links_max = (crate::proto::MAX_SEATS + crate::host::MAX_PENDING + 4 * MAX_SILENT) as u8;
     let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: links_max };
     let cfg = NetConfig { lossy_send_queue_bytes: BLUETOOTH_LOSSY_QUEUE, max_room_players: links_max, virtual_door_key: true, withhold_host_attestation: Some(true), ..cfg.clone() }.lan_only();
     let handle = decented_net::host_virtual(&cfg, id, room, links);
     let proof = handle.door_key().map(|door| prove_host(id, &door));
-    QuicHost { proof, ..QuicHost::over_radio(handle) }
+    let waiting = Waiting::new(usize::from(links_max) - usize::from(cfg.host_has_player)).at_most(MAX_SILENT);
+    QuicHost { proof, waiting: Some(waiting), ..QuicHost::over_radio(handle) }
 }
 
 /// A fresh id for a Bluetooth room, shown as "1A2B" to anyone in range.
@@ -110,6 +114,11 @@ fn proves_host(door: &[u8; 32], key: &[u8; 32], sig: &[u8; 64]) -> bool {
     use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
     let (Ok(key_point), Ok(sig)) = (XOnlyPublicKey::from_slice(key), Signature::from_slice(sig)) else { return false };
     nostr::SECP256K1.verify_schnorr(&sig, &Message::from_digest(host_key_digest(door, key)), &key_point).is_ok()
+}
+
+/// How many connections a room takes: the host's own player needs none.
+fn places(cfg: &NetConfig) -> usize {
+    crate::proto::MAX_SEATS.min(cfg.max_room_players as usize) - usize::from(cfg.host_has_player)
 }
 
 /// Join by room code (online, through the relays).
@@ -217,6 +226,13 @@ pub struct QuicHost {
     virtual_host: bool,
     /// What a [`host_virtual_room`] shows the people it lets in.
     proof: Option<HostProof>,
+    /// Peers that have not said hello yet, and the clock on them. Only for a
+    /// room players walk into: a listener bound to one armed session has none.
+    waiting: Option<Waiting>,
+    /// Told to close while every place was taken: see [`QuicHost::closes_later`].
+    close_later: bool,
+    /// A phone's room, where a joiner should read that a full room is full.
+    says_full: bool,
 }
 
 /// Whether someone without a My Signet approval may be seated. `admitted_by`
@@ -225,6 +241,11 @@ pub struct QuicHost {
 /// it came over a link it opened.
 fn takes_guest(nearby_guests: bool, gated: bool, virtual_host: bool, admitted_by: Admission) -> bool {
     nearby_guests && !gated && (virtual_host || admitted_by == Admission::Lan)
+}
+
+/// The words the host itself uses when every seat is taken.
+fn tell_full(h: &HostHandle, peer: PeerId) {
+    h.send_reliable(peer, Bytes::from(encode(&ToClient::Closed("lobby full".into()))));
 }
 
 impl QuicHost {
@@ -241,6 +262,9 @@ impl QuicHost {
             nearby_guests: false,
             virtual_host: false,
             proof: None,
+            waiting: None,
+            close_later: false,
+            says_full: false,
         }
     }
 
@@ -267,6 +291,26 @@ impl QuicHost {
     /// Whether this seated peer is a guest: no approval, or one that ended.
     pub fn is_guest(&self, peer: PeerKey) -> bool {
         self.guests.contains(&peer)
+    }
+
+    /// The listener now takes one armed session's players only. They are known
+    /// already and say no hello.
+    pub(crate) fn expect_no_hello(&mut self) {
+        self.waiting = None;
+        self.close_later = false;
+    }
+
+    /// A lobby closes its door when it fills. Closed, the listener turns a
+    /// newcomer away as if their code were out of date, or does not answer at
+    /// all. Full, it says "Room full.", and lets in just as few. So a phone's
+    /// room with every place taken stays as it is, and closes when one is free
+    /// (unless it was opened again by then). The token stays the same then: an
+    /// armed switch may have handed it to the players who are leaving. Opening
+    /// changes it as ever.
+    fn closes_later(&mut self, open: bool) -> bool {
+        let taken = self.handle.as_ref().map_or(0, |h| h.peer_count());
+        self.close_later = !open && self.says_full && self.waiting.as_ref().is_some_and(|w| w.full(taken));
+        self.close_later
     }
 
     fn seated(&self, peer: PeerKey) -> bool {
@@ -337,6 +381,9 @@ impl QuicHost {
                 nearby_guests: false,
                 virtual_host: false,
                 proof: None,
+                waiting: None,
+                close_later: false,
+                says_full: false,
             },
         )
     }
@@ -379,7 +426,24 @@ impl HostTransport for QuicHost {
         }
         let h = self.handle.as_ref()?;
         loop {
-            match h.poll()? {
+            let Some(event) = h.poll() else {
+                // Everything that arrived has been read: see who is still silent.
+                if let Some(w) = &mut self.waiting {
+                    for (peer, why) in w.overdue(Instant::now(), h.peer_count()) {
+                        log::info!("[net] peer {peer} never said hello: let go ({why:?})");
+                        if why == LetGo::PlaceNeeded {
+                            tell_full(h, PeerId(peer));
+                        }
+                        h.disconnect(PeerId(peer));
+                    }
+                    if self.close_later && !w.full(h.peer_count()) {
+                        self.close_later = false;
+                        h.set_open_keeping_token(false);
+                    }
+                }
+                return None;
+            };
+            match event {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, admitted_by, .. } => {
@@ -411,6 +475,14 @@ impl HostTransport for QuicHost {
                             continue;
                         }
                     }
+                    if let Some(w) = &mut self.waiting {
+                        if !w.arrived(peer.0, pubkey.to_bytes(), HELLO, Instant::now(), h.peer_count()) {
+                            log::info!("[net] {peer} refused the last place: it lately held one and said nothing");
+                            tell_full(h, peer);
+                            h.disconnect(peer);
+                            continue;
+                        }
+                    }
                     match info {
                         Some(info) => { self.approved.insert(peer.0, info.valid_until); }
                         None => { self.guests.insert(peer.0); }
@@ -420,6 +492,7 @@ impl HostTransport for QuicHost {
                     return Some(HostNetEvent::Joined { peer: peer.0, path });
                 }
                 HostEvent::PeerLeft { peer, reason } => {
+                    if let Some(w) = &mut self.waiting { w.left(peer.0, Instant::now()); }
                     self.paths.remove(&peer.0);
                     self.admitted.remove(&peer.0);
                     let seated = self.guests.remove(&peer.0) | self.approved.remove(&peer.0).is_some();
@@ -429,6 +502,9 @@ impl HostTransport for QuicHost {
                 }
                 HostEvent::Reliable { peer, bytes } => {
                     if !self.seated(peer.0) { continue; }
+                    if let Some(w) = &mut self.waiting {
+                        if w.is_waiting(peer.0) && matches!(decode::<ToHost>(&bytes), Some(ToHost::Hello { .. })) { w.done(peer.0); }
+                    }
                     return Some(HostNetEvent::Reliable { peer: peer.0, bytes: bytes.to_vec() })
                 }
                 HostEvent::Lossy { peer, bytes } => {
@@ -470,6 +546,7 @@ impl HostTransport for QuicHost {
     }
 
     fn set_open(&mut self, open: bool) {
+        if self.closes_later(open) { return; }
         if let Some(h) = &self.handle {
             if h.is_open() != open {
                 h.set_open(open);
@@ -478,6 +555,7 @@ impl HostTransport for QuicHost {
     }
 
     fn set_open_keeping_token(&mut self, open: bool) {
+        if self.closes_later(open) { return; }
         if let Some(h) = &self.handle {
             if h.is_open() != open {
                 h.set_open_keeping_token(open);
@@ -491,6 +569,10 @@ impl HostTransport for QuicHost {
 
     fn guest(&self, peer: PeerKey) -> bool {
         self.is_guest(peer)
+    }
+
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        self.waiting.as_ref().map_or_else(Vec::new, Waiting::silent)
     }
 
     fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {
@@ -956,7 +1038,8 @@ impl ClientTransport for QuicClient {
                 }
                 ClientNetEvent::Connected {
                 host: Some(HostIdentity {
-                    name: host_name,
+                    // Left empty when the host gave none: the app has its own words for that.
+                    name: if host_name.trim().is_empty() { String::new() } else { shown_name(&host_name) },
                     pubkey: host_pubkey.to_hex(),
                     npub: decented_net::npub_of(&host_pubkey),
                 }),
@@ -1122,6 +1205,39 @@ mod door_key_tests {
 #[cfg(test)]
 mod guest_tests {
     use super::*;
+
+    /// Going back to a nearby host that cannot show an approval: only the one
+    /// this phone was playing with will do, whoever answers at its address.
+    #[test]
+    fn a_nearby_rejoin_takes_only_the_same_host() {
+        let mut cfg = net_config(std::env::temp_dir()).lan_only();
+        cfg.lan_port = 0;
+        let id = Identity::ephemeral();
+        let mut host = host_room(&cfg, &id, "Rejoin");
+        host.set_nearby_guests(true);
+        let start = Instant::now();
+        let wait = |host: &mut QuicHost| {
+            host.poll();
+            assert!(start.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        while !host.is_ready() { wait(&mut host); }
+        let h = host.handle().unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], h.local_addr().unwrap().port()));
+        let token = h.lan_token();
+        for (key, taken) in [([9u8; 32], false), (id.pubkey().to_bytes(), true)] {
+            let mut client = rejoin_nearby(&cfg, &Identity::ephemeral(), addr, &token, key);
+            let got = loop {
+                wait(&mut host);
+                match client.poll() {
+                    Some(ClientNetEvent::Connected { .. }) => break true,
+                    Some(ClientNetEvent::Failed(_)) => break false,
+                    _ => {}
+                }
+            };
+            assert_eq!(got, taken);
+        }
+    }
 
     #[test]
     fn only_people_nearby_are_guests_and_only_where_the_room_takes_them() {

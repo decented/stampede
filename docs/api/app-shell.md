@@ -50,7 +50,9 @@ pub enum Transition { None, Push(Box<dyn Screen>), Replace(Box<dyn Screen>), Cut
 Push/Replace/Pop/PopTo fade through the background colour (0.14 s out, 0.22 s
 in); input is held back (`ctx.touches` empty) during the fade-out. `Cut` swaps
 at once. `Pop` on the first screen quits: on Android that is `moveTaskToBack`
-(the loop keeps running), on desktop the window closes.
+(the loop keeps running), on desktop the window closes. `PopTo` a
+screen that is not there leaves the online screens; if there is nothing under
+them, Multiplayer takes their place.
 
 `Ctx` (built by the engine each call): `dt`, `time`, `viewport`
 (`screen`, `safe`, `insets`, `ppp` in UI points), `touches`, `keys`, `haptics`,
@@ -270,6 +272,12 @@ service while an approval is waiting. Headless shots and unit harnesses stage
 screens without persisted accounts; real network entry points always reload and
 check approval independently.
 
+Signed out, nothing connects to My Signet's relays: not the launch, nor hosting
+or joining nearby. `Account` reads what is stored over a relay layer that goes
+nowhere, connects for a stored sign-in (finished or not) or when the player
+starts one, and disconnects when that sign-in is cancelled or fails and after a
+sign-out. `identity_for_online` and `identity_for_nearby` only read.
+
 **Only online play needs a sign-in.** The app opens on Home and never on a
 sign-in page. Racing alone, training, the track designer, settings, and hosting
 or joining nearby (the same Wi-Fi, or Bluetooth) all work signed out. These need My Signet and a
@@ -294,12 +302,16 @@ valid approval: Host online, joining by code or link, invites, and Keeps.
 - When an approval ends, a session for which `OnlineSession::needs_approval()`
   is true ends as before (an online room, a join by code or invite, a protected
   room). A nearby game goes on, with the player as a guest.
+- A player who sent an approval and is turned away with `SIGN_IN_TO_JOIN` is
+  told to check the date and time on both phones, not to sign in.
 
 **On the same Wi-Fi anyone can join a room.** There is no Accept step: a phone
 on the network that sees the room in Nearby can join it, signed in or not, and
 this is also true of the Wi-Fi side of an online room. Others see a guest's
-typed name, their ostrich and the words "not signed in" under the name. No
-persona and no approval is sent. The game's own random network key for that
+typed name, their ostrich and the words "not signed in" under the name. A host
+that showed this phone no approval is labelled whatever its seat list says
+(`OnlineSession::host_unmarked` adds a "Host" line when no seat carries the
+mark). No persona and no approval is sent. The game's own random network key for that
 phone is, as for every player. The name proves nothing about who it is.
 "Protect this room" needs everyone signed in and says so.
 

@@ -386,6 +386,11 @@ impl<L: HostTransport> HostTransport for HostLink<L> {
         // A door that has gone vouches for nobody.
         self.of_peer(peer, |d, p| d.guest(p)).unwrap_or(true)
     }
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        let g = self.lock();
+        let radio = g.bt.iter().chain(&g.draining).flat_map(|d| d.host.silent_peers().into_iter().filter_map(|raw| key(d.gen, raw)));
+        g.lan.silent_peers().into_iter().chain(radio).collect()
+    }
     fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {
         self.of_peer(peer, |d, p| d.host_proof(p)).flatten()
     }

@@ -142,6 +142,11 @@ pub trait HostTransport: Send {
     /// nearby). Required, so a wrapper cannot hide one: guests are shown as
     /// such and keep a room from being armed.
     fn guest(&self, peer: PeerKey) -> bool;
+    /// Peers that are in and have not said hello yet, for a transport that keeps
+    /// count of them ([`crate::waiting`]).
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        Vec::new()
+    }
     /// What to show this peer when it is let in, if its welcome was signed by
     /// a door key rather than the host's own. `None` for every other peer.
     fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {

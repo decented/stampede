@@ -84,6 +84,22 @@ Anyone else is disconnected with `SIGN_IN_TO_JOIN`, not banned, so they can stil
 come in nearby. When an approval runs out during a game, a peer who came in
 nearby stays as a guest and any other is disconnected.
 
+A connection holds one of the room's places even before it has a seat, so a
+room made by `host_room` or `host_virtual_room` lets go of peers that never say
+`Hello` (`waiting::Waiting`): after ten seconds, or after one and a half when
+fewer than two places are free, the oldest first and only as many as needed.
+An approval makes no difference, as anyone can sign their own. It is a
+disconnect, not a ban, but for half a minute that key may not take the last
+free place. Someone who keeps connecting under new keys can still be in the way
+for a moment each time.
+The clock is real time, runs in every phase and in the background, leaves out
+time the host was asleep, and is in no checkpoint. A phone's room in which
+every place is taken answers "Room full." until one is free, also after the
+lobby or the race has closed it. A listener pinned to an armed
+session has no such clock: its players are known and say no `Hello`. A door
+where people wait for a person's answer uses the same `Waiting` with a longer
+`Patience`.
+
 `QuicClient` refuses a host with no valid approval unless this phone dialled it
 nearby: `join_nearby` (which forces `lan_only`) or `join_virtual`. A join by code
 or invite refuses it even when the code resolves on the same Wi-Fi.
@@ -115,13 +131,15 @@ no lobby and nothing it sends is acted on. The network door has no such step.
 |---|---|
 | Time for the host to answer (`PENDING_MS`) | 60 s |
 | People waiting at once (`MAX_PENDING`) | 3 |
-| A link that never says hello (`HELLO_MS`) | let go after 10 s |
-| Such links at once (`MAX_SILENT`) | 4, then the oldest goes (never one under 1.5 s old) |
+| A link that never says hello (`waiting::HELLO`) | let go after 10 s |
+| Such links at once (`waiting::MAX_SILENT`) | 4, then the oldest goes (never one under 1.5 s old) |
 | Bluetooth players in a room (`MAX_BLUETOOTH_PLAYERS`) | 3 |
 
 No, no answer and too many are told in words (`HOST_SAID_NO`, `HOST_NO_ANSWER`,
 `TOO_MANY_WAITING`, `BLUETOOTH_FULL`), and none of them is a ban. The door has more
-links than all these need together, so silent ones never keep a real player out.
+links than all these need together, so silent ones never keep a real player out. Both
+doors count silent peers the same way (`waiting::Waiting`, above); Bluetooth only adds
+the limit of four, as a radio carries few links.
 
 **What a joiner learns.** Before a yes: the radio room id. The welcome is signed by a
 key made for that opening of the door (`virtual_door_key`), carries no approval, and

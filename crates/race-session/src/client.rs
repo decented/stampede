@@ -845,7 +845,7 @@ impl ClientSession {
                     }
                 }
             }
-            ToClient::Results(r) => {
+            ToClient::Results(mut r) => {
                 // Racer indices and places come from the host: check them.
                 let n = self.view.as_ref().map_or(proto::MAX_SEATS, |v| v.world.racers.len());
                 let sane = r.rows.len() <= n
@@ -853,6 +853,9 @@ impl ClientSession {
                 if !sane {
                     log::warn!("[client] malformed results ignored");
                     return;
+                }
+                for row in &mut r.rows {
+                    row.name = proto::shown_name(&row.name);
                 }
                 self.results = Some(r);
                 self.phase = ClientPhase::Results;

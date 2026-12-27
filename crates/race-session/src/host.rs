@@ -68,12 +68,6 @@ const EDGE_BITS: u8 = (1 << 2) | (1 << 4) | (1 << 5);
 pub const PENDING_MS: u64 = 60_000;
 /// Most people waiting for an answer at once; more are turned away.
 pub const MAX_PENDING: usize = 3;
-/// A Bluetooth joiner that links and never asks to join is let go after this.
-pub const HELLO_MS: u64 = 10_000;
-/// Most such silent links at once; the oldest goes to make room for the next.
-pub const MAX_SILENT: usize = 4;
-/// ...but never one this new: its request may be on the way.
-pub const HELLO_GRACE_MS: u64 = 1_500;
 /// Most players on Bluetooth in one room.
 pub const MAX_BLUETOOTH_PLAYERS: usize = 3;
 /// What a joiner is told when the host says no, says nothing, or cannot be asked.
@@ -302,9 +296,6 @@ pub struct HostAuthority {
     /// state, in no checkpoint: a room with any cannot be armed.
     #[serde(skip)]
     pending: Vec<PendingJoiner>,
-    /// Bluetooth peers that have linked and not said hello, oldest first, and when.
-    #[serde(skip)]
-    silent: Vec<(PeerKey, u64)>,
 }
 
 impl HostAuthority {
@@ -344,7 +335,6 @@ impl HostAuthority {
             own_guest: false,
             guest_seats: Vec::new(),
             pending: Vec::new(),
-            silent: Vec::new(),
         }
     }
 
@@ -758,7 +748,7 @@ impl HostAuthority {
     /// Turn everyone waiting away, and whoever has linked and not yet asked
     /// (the host switched Bluetooth off, or the room is about to be protected).
     pub fn drop_waiting(&mut self, why: &str) {
-        for (peer, _) in std::mem::take(&mut self.silent) {
+        for peer in self.transport.silent_peers().into_iter().filter(|p| is_bluetooth_peer(*p)) {
             self.refuse(peer, why);
         }
         for p in std::mem::take(&mut self.pending) {
@@ -770,19 +760,6 @@ impl HostAuthority {
         while let Some(i) = self.pending.iter().position(|p| self.now.saturating_sub(p.since) > PENDING_MS) {
             let p = self.pending.remove(i);
             self.refuse(p.peer, HOST_NO_ANSWER);
-        }
-    }
-
-    /// Let go of Bluetooth peers that linked and said nothing: they would hold
-    /// the door against real players. No ban.
-    fn expire_silent(&mut self) {
-        while let Some(&(peer, since)) = self.silent.first() {
-            let limit = if self.silent.len() > MAX_SILENT { HELLO_GRACE_MS } else { HELLO_MS };
-            if self.now.saturating_sub(since) < limit {
-                break;
-            }
-            self.silent.remove(0);
-            self.transport.disconnect(peer);
         }
     }
 
@@ -968,7 +945,6 @@ impl HostAuthority {
     pub(crate) fn finish_update(&mut self) {
         let now = self.now;
         self.expire_pending();
-        self.expire_silent();
         match self.phase {
             HostPhase::Lobby => {
                 if self.cfg.auto_start && !self.humans.is_empty() && self.can_start() && self.humans.iter().all(|h| h.ready) {
@@ -1001,9 +977,6 @@ impl HostAuthority {
             HostNetEvent::Joined { peer, path } => {
                 log::debug!("[host] peer {peer} linked via {path:?}");
                 let _ = path;
-                if is_bluetooth_peer(peer) {
-                    self.silent.push((peer, self.now));
-                }
             }
             HostNetEvent::Left { peer } => self.on_left(peer),
             HostNetEvent::Reliable { peer, bytes } => self.on_reliable(peer, &bytes),
@@ -1166,7 +1139,6 @@ impl HostAuthority {
     }
 
     fn on_hello(&mut self, peer: PeerKey, proto: u32, name: &str, character: u8) {
-        self.silent.retain(|(p, _)| *p != peer);
         if proto != PROTO_VERSION {
             self.send(peer, &ToClient::Closed(format!("version mismatch (host {PROTO_VERSION}, you {proto})")));
             self.transport.disconnect(peer);
@@ -1254,7 +1226,6 @@ impl HostAuthority {
         self.migration_rx.remove(&peer);
         self.migration_events.retain(|(p, _)| *p != peer);
         self.pending.retain(|p| p.peer != peer);
-        self.silent.retain(|(p, _)| *p != peer);
         let Some(id) = self.by_peer.remove(&peer) else { return };
         if let Some(i) = self.humans.iter().position(|h| h.id == id) {
             let h = self.humans.remove(i);

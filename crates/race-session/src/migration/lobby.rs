@@ -25,7 +25,7 @@ use super::{
 use crate::host::{HostAuthority, HostPhase};
 use crate::net::{QuicClient, QuicHost};
 use crate::proto::{
-    decode, encode, ToClient, ToClientMigration, ToHost, ToHostMigration, MAX_RELIABLE_LEN,
+    decode, encode, shown_name, ToClient, ToClientMigration, ToHost, ToHostMigration, MAX_RELIABLE_LEN,
 };
 use crate::transport::{
     ClientNetEvent, ClientTransport, HostNetEvent, HostTransport, LinkPath, PeerKey,
@@ -185,7 +185,8 @@ fn arming_refusal(host: &HostAuthority, network: &QuicHost, selected: PeerKey) -
         .or(host.pending_joiners().first().map(|_| "a joiner"));
     if let Some(name) = bluetooth {
         return Some(format!(
-            "Arming is refused while Bluetooth players are in the room ({name})."
+            "Arming is refused while Bluetooth players are in the room ({}).",
+            shown_name(name)
         ));
     }
     if let Some(h) = remote
@@ -194,7 +195,7 @@ fn arming_refusal(host: &HostAuthority, network: &QuicHost, selected: PeerKey) -
     {
         return Some(format!(
             "Arming is LAN-only: {} did not join over the local network.",
-            h.name
+            shown_name(&h.name)
         ));
     }
     if let Some(name) = guest_name(host, network) {
@@ -212,7 +213,7 @@ fn guest_name(host: &HostAuthority, network: &QuicHost) -> Option<String> {
     host.humans
         .iter()
         .find(|h| if h.host { host.own_guest() } else { network.is_guest(h.peer) })
-        .map(|h| crate::proto::shown_name(&h.name))
+        .map(|h| shown_name(&h.name))
 }
 
 fn needs_sign_in(name: &str) -> String {
@@ -224,7 +225,7 @@ fn seated_name(host: &HostAuthority, peer: PeerKey) -> Option<String> {
     host.humans
         .iter()
         .find(|h| h.id == *id)
-        .map(|h| h.name.clone())
+        .map(|h| shown_name(&h.name))
 }
 
 /// What the frozen boundary holds for the authority, in arrival order.
@@ -937,7 +938,7 @@ impl HostArming {
         for human in &host.humans {
             let player = u64::from(human.id) + 1;
             if human.peer < LOCAL_PEER_BASE {
-                pending.insert(human.peer, (player, human.name.clone()));
+                pending.insert(human.peer, (player, shown_name(&human.name)));
                 continue;
             }
             // The playing host's own seat: the original signs for itself.
