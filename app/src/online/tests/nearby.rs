@@ -457,6 +457,46 @@ fn a_signed_out_player_changes_their_name_on_the_nearby_screen() {
     assert_eq!(Profile::load(&p.dir()).name, "Ada");
 }
 
+/// What does not fit on this phone's screen: buttons and text off it, and
+/// buttons on top of each other.
+fn misfits(p: &mut Own, what: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    BUTTON_RECTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = p.frame();
+    let buttons = BUTTON_RECTS.with(|r| r.borrow_mut().take()).unwrap();
+    let safe = out.viewport.safe;
+    let mut bad = |why: String| errors.push(format!("{what}: {why}"));
+    for (i, (id, r, clip)) in buttons.iter().enumerate() {
+        let r = r.intersect(*clip);
+        if !r.is_positive() {
+            continue;
+        }
+        if !safe.expand(1.0).contains_rect(r) {
+            bad(format!("button {id} at {r:?} outside {safe:?}"));
+        }
+        for (other, o, oclip) in &buttons[..i] {
+            let both = r.intersect(o.intersect(*oclip));
+            if both.width() > 1.0 && both.height() > 1.0 {
+                bad(format!("buttons {id} and {other} overlap at {both:?}"));
+            }
+        }
+    }
+    for cs in &out.egui.shapes {
+        let mut texts = Vec::new();
+        walk(&cs.shape, &mut texts);
+        for (t, r) in texts {
+            let r = r.intersect(cs.clip_rect);
+            if r.is_positive() && !safe.expand(3.0).contains_rect(r) {
+                bad(format!("text {t:?} at {r:?} outside {safe:?}"));
+            }
+        }
+    }
+    errors
+}
+
+/// Narrow and ordinary phones, both ways up.
+const PHONES: [(u32, u32); 6] = [(320, 640), (360, 740), (412, 915), (640, 320), (740, 360), (915, 412)];
+
 /// What a signed-out player sees, on narrow and ordinary phones, both ways up:
 /// every button and line on the screen and no two buttons on top of each other.
 #[test]
@@ -475,40 +515,11 @@ fn signed_out_screens_fit_phones_320_to_412_wide() {
         ("lobby", || Box::new(LobbyScreen::lobby_sample())),
     ];
     for (name, make) in screens {
-        for (w, h) in [(320, 640), (360, 740), (412, 915), (640, 320), (740, 360), (915, 412)] {
+        for (w, h) in PHONES {
             let mut p = Own::new("Wobblewing 9", make());
             (p.size, p.ppp) = ((w * 2, h * 2), 2.0);
             p.run(120);
-            BUTTON_RECTS.with(|r| *r.borrow_mut() = Some(Vec::new()));
-            let out = p.frame();
-            let buttons = BUTTON_RECTS.with(|r| r.borrow_mut().take()).unwrap();
-            let safe = out.viewport.safe;
-            let mut bad = |why: String| errors.push(format!("{name} {w}x{h}: {why}"));
-            for (i, (id, r, clip)) in buttons.iter().enumerate() {
-                let r = r.intersect(*clip);
-                if !r.is_positive() {
-                    continue;
-                }
-                if !safe.expand(1.0).contains_rect(r) {
-                    bad(format!("button {id} at {r:?} outside {safe:?}"));
-                }
-                for (other, o, oclip) in &buttons[..i] {
-                    let both = r.intersect(o.intersect(*oclip));
-                    if both.width() > 1.0 && both.height() > 1.0 {
-                        bad(format!("buttons {id} and {other} overlap at {both:?}"));
-                    }
-                }
-            }
-            for cs in &out.egui.shapes {
-                let mut texts = Vec::new();
-                walk(&cs.shape, &mut texts);
-                for (t, r) in texts {
-                    let r = r.intersect(cs.clip_rect);
-                    if r.is_positive() && !safe.expand(3.0).contains_rect(r) {
-                        bad(format!("text {t:?} at {r:?} outside {safe:?}"));
-                    }
-                }
-            }
+            errors.extend(misfits(&mut p, &format!("{name} {w}x{h}")));
         }
     }
     errors.sort();
@@ -543,4 +554,199 @@ fn a_host_in_the_background_still_lets_a_silent_phone_go() {
     }
     assert!(held.unwrap() > Duration::from_secs(8), "{held:?}");
     assert!(host.has_session());
+}
+
+/// A host that shows this phone no approval, marks nobody and lists no seat of
+/// its own is still labelled: by this phone's check, not the host's word.
+#[test]
+fn an_unproven_host_without_a_seat_is_labelled_not_signed_in() {
+    /// Tells everyone that nobody is a guest.
+    struct Hushed(Arc<Mutex<QuicHost>>);
+    impl HostTransport for Hushed {
+        fn poll(&mut self) -> Option<race_session::HostNetEvent> { self.0.lock().unwrap().poll() }
+        fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) { self.0.lock().unwrap().send_reliable(peer, bytes) }
+        fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) { self.0.lock().unwrap().send_lossy(peer, bytes) }
+        fn kick(&mut self, peer: PeerKey) { self.0.lock().unwrap().kick(peer) }
+        fn set_open(&mut self, open: bool) { self.0.lock().unwrap().set_open(open) }
+        fn set_open_keeping_token(&mut self, open: bool) { self.0.lock().unwrap().set_open_keeping_token(open) }
+        fn rtt_ms(&self, peer: PeerKey) -> Option<u32> { self.0.lock().unwrap().rtt_ms(peer) }
+        fn guest(&self, _: PeerKey) -> bool { false }
+        fn shutdown(&mut self) { self.0.lock().unwrap().shutdown() }
+    }
+    let net = lan_cfg();
+    for proven in [false, true] {
+        let id = if proven { approved() } else { Identity::ephemeral() };
+        let mut quic = race_session::host_room(&net, &id, "Alice's race");
+        quic.set_nearby_guests(true);
+        let link = Arc::new(Mutex::new(quic));
+        let mut host = HostAuthority::new_headless(Box::new(Hushed(link.clone())), HostConfig { bots: 1, auto_start: false, ..HostConfig::default() });
+        let (clock, t) = (LoopClock::real(), Instant::now());
+        while !link.lock().unwrap().is_ready() {
+            host.update(clock.now_ms());
+            assert!(t.elapsed() < Duration::from_secs(10 * WAIT_SLACK));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let room = {
+            let quic = link.lock().unwrap();
+            let h = quic.handle().unwrap();
+            LanRoom { name: "Alice's race".into(), code: h.code().into(), player_count: 1, max_players: 8, addr: std::net::SocketAddr::from(([127, 0, 0, 1], h.local_addr().unwrap().port())), token: h.lan_token() }
+        };
+        let mut p = Own::signed_in("Typed", "Persona", Box::new(Root));
+        p.run(2);
+        let s = OnlineSession::join_nearby(&p.dir(), &room, "Persona", 1).unwrap();
+        p.phone.engine.apply(Transition::Push(Box::new(JoinScreen::connecting(s, &room.name))));
+        while p.phone.top() != "lobby" {
+            host.update(clock.now_ms());
+            p.frame();
+            assert!(t.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "never seated");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for battle in [None, Some(race_session::BattleSetup::new(TrackId::DustBowl))] {
+            host.set_battle(battle);
+            for (w, h) in PHONES {
+                (p.size, p.ppp) = ((w * 2, h * 2), 2.0);
+                for _ in 0..90 {
+                    host.update(clock.now_ms());
+                    p.frame();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let what = format!("{w}x{h} battle {}", battle.is_some());
+                assert_eq!(p.phone.slot().with(|s| s.me().lobby().unwrap().battle.is_some()), Some(battle.is_some()));
+                assert_eq!(marked(&mut p), usize::from(!proven), "{what}");
+                let errors = misfits(&mut p, &what);
+                assert!(errors.is_empty(), "{}", errors.join("\n"));
+                let seen = p.seen();
+                if let Some((_, mine)) = seen.iter().find(|(t, _)| t == NOT_SIGNED_IN) {
+                    let over: Vec<_> = seen.iter().filter(|(t, r)| {
+                        let both = r.intersect(*mine);
+                        t != NOT_SIGNED_IN && !t.is_empty() && both.width() > 0.5 && both.height() > 3.0
+                    }).collect();
+                    assert!(over.is_empty(), "{what}: on top of {over:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Leaving a room ends on a screen with something on it, however the room was
+/// reached, and so does a room that could not be opened.
+#[test]
+fn leaving_a_room_lands_on_a_live_screen_from_every_way_in() {
+    use crate::ui::screens::account::AccountScreen;
+    let _turn = lan_cfg();
+    struct Under;
+    impl Screen for Under {
+        fn name(&self) -> &'static str {
+            "under"
+        }
+    }
+    let gate = || Box::new(AccountScreen::online(Some(Box::new(JoinScreen::new()))));
+    for under in [true, false] {
+        let mut p = Own::new("Fresh", if under { Box::new(Under) } else { gate() });
+        if under {
+            p.phone.engine.apply(Transition::Push(gate()));
+        }
+        p.run(60);
+        p.tap(PLAY_NEARBY);
+        p.tap("Host a nearby game");
+        p.run(60);
+        assert!(p.has_session() && p.phone.top() == "lobby", "{:?}", p.phone.stack());
+        p.phone.engine.request_back();
+        p.run(90);
+        assert!(!p.has_session());
+        assert!(!["lobby", "join", "play_online"].contains(&p.phone.top()), "{:?}", p.phone.stack());
+        assert_eq!(p.phone.stack().contains(&"under"), under);
+    }
+    // The app opened straight on a lobby.
+    let mut p = Own::new("Direct", Box::new(LobbyScreen::new()));
+    let s = OnlineSession::host_nearby(&p.dir(), "Direct", 0, HostConfig::default()).unwrap();
+    p.phone.engine.svc.online.put(s);
+    p.run(60);
+    assert_eq!(p.phone.stack(), ["lobby"]);
+    p.phone.engine.request_back();
+    p.run(90);
+    assert_eq!((p.phone.stack(), p.has_session()), (vec!["multiplayer"], false));
+    // `--screen lobby_host` signed out: its room cannot be opened.
+    let mut p = Own::new("Refused", Box::new(LobbyScreen::open_host()));
+    p.run(90);
+    assert_eq!((p.phone.stack(), p.has_session()), (vec!["multiplayer"], false));
+    assert_eq!(p.phone.engine.svc.toast.as_ref().map(|t| t.text.as_str()), Some("Sign in with My Signet to play online."));
+}
+
+/// As `a_nearby_game_outlives_the_approval_and_an_online_one_does_not`, with
+/// the app in the background all the while: no frames, only its ticks.
+#[test]
+fn an_approval_that_ends_in_the_background_is_noticed_there() {
+    let cfg = lan_cfg();
+    let mut near = Own::signed_in("Typed", "Persona", Box::new(NearbyScreen::new()));
+    near.run(60);
+    near.tap("Host a nearby game");
+    listed(&mut near);
+    let mut net = cfg.clone();
+    net.relays = vec!["wss://relay.invalid".into()];
+    let id = approved();
+    let handle = decented_net::host_with_relay(&net, &id, RoomInfo { name: "Online".into(), max_players: 8 }, Some(Box::new(decented_net::relay::FakeRelayHub::new().client())));
+    let mut online = Own::signed_in("Typed", "Persona", Box::new(Root));
+    online.phone.open_lobby(open_room(&net, id, QuicHost::new(handle)));
+    online.run(60);
+    for (mut p, nearby) in [(near, true), (online, false)] {
+        p.phone.engine.on_background();
+        let away = |p: &mut Own| {
+            for _ in 0..30 {
+                p.phone.engine.background_tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        away(&mut p);
+        assert!(p.has_session());
+        assert_eq!(p.phone.slot().with(|s| s.signed_out_host()), Some(false));
+        account::tests::sign_out(p.phone.engine.svc.account.as_mut().unwrap());
+        away(&mut p);
+        assert_eq!(p.has_session(), nearby, "before the app is opened again");
+        if nearby {
+            assert_eq!(p.phone.slot().with(|s| s.signed_out_host()), Some(true), "a guest in its own room");
+        }
+        p.phone.engine.on_foreground();
+        p.run(90);
+        assert_eq!(p.phone.top(), if nearby { "lobby" } else { "multiplayer" });
+    }
+}
+
+/// Turned away online by a host that could not check the approval: signing in
+/// is no answer for someone who has. Someone who sent none is told to.
+#[test]
+fn a_signed_in_player_turned_away_online_is_told_to_check_the_clocks() {
+    let cfg = lan_cfg();
+    let hub = decented_net::relay::FakeRelayHub::new();
+    let host_id = approved();
+    let mut host = QuicHost::new(decented_net::host_with_relay(&cfg, &host_id, RoomInfo { name: "Online".into(), max_players: 8 }, Some(Box::new(hub.client()))));
+    let t = Instant::now();
+    while !host.is_ready() {
+        host.poll();
+        assert!(t.elapsed() < Duration::from_secs(10 * WAIT_SLACK));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let code = host.code().unwrap().to_string();
+    // An approval the host cannot make sense of, whatever the reason.
+    let unread = Identity::ephemeral().with_attestation(approved().attestation().unwrap().to_string());
+    for (id, want) in [(unread, HOST_COULD_NOT_CHECK), (Identity::ephemeral(), "That game needs a My Signet sign-in.")] {
+        // Allowed online by this phone's own check, or it would not ask at all.
+        let mut p = Own::signed_in("Joiner", "Persona", Box::new(Root));
+        p.run(2);
+        let link = QuicClient::new(decented_net::join_with_relay(&cfg, &id, &code, Box::new(hub.client())));
+        let s = OnlineSession::network_client(cfg.clone(), id, link, &code, None, "Joiner", 0);
+        p.phone.engine.apply(Transition::Push(Box::new(JoinScreen::connecting(s, "Online"))));
+        let t = Instant::now();
+        while !p.shows(want) {
+            host.poll();
+            assert!(t.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "{:?}", p.seen().iter().map(|(t, _)| t).collect::<Vec<_>>());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (w, h) in PHONES {
+            (p.size, p.ppp) = ((w * 2, h * 2), 2.0);
+            p.run(60);
+            let errors = misfits(&mut p, &format!("{w}x{h}"));
+            assert!(p.shows(want) && errors.is_empty(), "{}", errors.join("\n"));
+        }
+    }
 }

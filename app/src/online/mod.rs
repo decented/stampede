@@ -791,6 +791,12 @@ impl OnlineSession {
         !self.is_host() && self.me().my_lobby_seat().is_some_and(|seat| self.not_signed_in(seat))
     }
 
+    /// The host showed this phone no approval, and none of the seats it lists
+    /// says so. Which seat is the host's, or that it has one, is only its word.
+    pub fn host_unmarked(&self) -> bool {
+        self.host_unproven() && !self.me().lobby().is_some_and(|l| l.seats.iter().any(|seat| seat.host && self.not_signed_in(seat)))
+    }
+
     /// Connected to a host who showed no valid approval (only a nearby one can be).
     fn host_unproven(&self) -> bool {
         let link = self.mig.as_ref().and_then(|m| m.client.as_ref()).filter(|_| !self.role.armed());
@@ -866,6 +872,8 @@ impl OnlineSession {
         let text = match self.me().phase() {
             // A Keep removes a player when their invite is revoked; say so plainly.
             ClientPhase::Closed(why) if self.keep_join && why == "kicked" => KEEP_REMOVED_TEXT.into(),
+            // Signed in, and turned away all the same: signing in is no answer.
+            ClientPhase::Disconnected(why) if why == race_session::SIGN_IN_TO_JOIN && self.sent_approval() => HOST_COULD_NOT_CHECK.into(),
             phase => dead_text(phase)?,
         };
         // A client the switch left out was told why before its link closed.
@@ -873,6 +881,11 @@ impl OnlineSession {
             MigrationState::Unprotected { reason } => format!("{text} ({reason})"),
             _ => text,
         })
+    }
+
+    /// This phone joined with a My Signet approval.
+    fn sent_approval(&self) -> bool {
+        self.mig.as_ref().is_some_and(|m| m.identity.attestation().is_some())
     }
 
     /// Worst round trip to anyone (host: its slowest guest; guest: to the host).
@@ -1000,6 +1013,10 @@ impl Drop for OnlineSession {
 
 /// What a player removed from a Keep (their invite revoked) is told.
 pub const KEEP_REMOVED_TEXT: &str = "You were removed from this Keep.";
+
+/// What a signed-in player is told when the host turned them away because it
+/// could not check their approval. A wrong clock on either phone is the likely cause.
+pub const HOST_COULD_NOT_CHECK: &str = "The host couldn't check your My Signet sign-in. Check both phones have the right date and time.";
 
 /// Why a room with `name` in it, not signed in, can't be protected.
 pub fn needs_sign_in(name: &str) -> String {
