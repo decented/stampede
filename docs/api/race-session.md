@@ -84,6 +84,18 @@ Anyone else is disconnected with `SIGN_IN_TO_JOIN`, not banned, so they can stil
 come in nearby. When an approval runs out during a game, a peer who came in
 nearby stays as a guest and any other is disconnected.
 
+A connection holds one of the room's places even before it has a seat, so a
+room made by `host_room` or `host_virtual_room` lets go of peers that never say
+`Hello` (`waiting::Waiting`): after ten seconds, or after two when the room is
+full, guests first and one at a time. It is a disconnect, not a ban. For a
+minute after that the last free place is kept for people with an approval, so
+a phone that keeps reconnecting cannot hold it; anyone else gets "lobby full".
+The clock is real time, runs in every phase and in the background, leaves out
+time the host was asleep, and is in no checkpoint. A listener pinned to an armed
+session has no such clock: its players are known and say no `Hello`. A door
+where people wait for a person's answer uses the same `Waiting` with a longer
+`Patience`.
+
 `QuicClient` refuses a host with no valid approval unless this phone dialled it
 nearby: `join_nearby` (which forces `lan_only`) or `join_virtual`. A join by code
 or invite refuses it even when the code resolves on the same Wi-Fi.

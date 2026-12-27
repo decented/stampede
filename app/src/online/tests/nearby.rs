@@ -404,7 +404,7 @@ fn a_nearby_game_outlives_the_approval_and_an_online_one_does_not() {
     net.relays = vec!["wss://relay.invalid".into()];
     let id = approved();
     let handle = decented_net::host_with_relay(&net, &id, RoomInfo { name: "Online".into(), max_players: 8 }, Some(Box::new(decented_net::relay::FakeRelayHub::new().client())));
-    let room = open_room(&net, id, handle);
+    let room = open_room(&net, id, QuicHost::new(handle));
     assert!(room.needs_approval());
     online.phone.open_lobby(room);
     online.run(30);
@@ -514,4 +514,33 @@ fn signed_out_screens_fit_phones_320_to_412_wide() {
     errors.sort();
     errors.dedup();
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// A silent phone is let go while the host's app is in the background too.
+#[test]
+fn a_host_in_the_background_still_lets_a_silent_phone_go() {
+    let _turn = lan_cfg();
+    let mut host = Own::new("Hosta", Box::new(NearbyScreen::new()));
+    host.run(60);
+    host.tap("Host a nearby game");
+    let room = listed(&mut host);
+    let net = race_session::net_config(host.dir());
+    let mut silent = race_session::join_nearby(&net, &Identity::ephemeral(), &room);
+    host.phone.engine.on_background();
+    let t = Instant::now();
+    let (mut up, mut held) = (None, None);
+    while held.is_none() {
+        assert!(host.phone.engine.wants_background_tick());
+        host.phone.engine.background_tick();
+        match silent.poll() {
+            Some(ClientNetEvent::Connected { .. }) => up = Some(Instant::now()),
+            Some(ClientNetEvent::Disconnected { .. }) => held = up.map(|at| at.elapsed()),
+            Some(ClientNetEvent::Failed(why)) => panic!("{why}"),
+            _ => {}
+        }
+        assert!(t.elapsed() < Duration::from_secs(20 * WAIT_SLACK), "a silent phone kept its place");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(held.unwrap() > Duration::from_secs(8), "{held:?}");
+    assert!(host.has_session());
 }

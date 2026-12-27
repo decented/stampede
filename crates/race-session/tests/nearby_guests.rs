@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use decented_net::relay::FakeRelayHub;
 use decented_net::{Identity, LanRoom, NetConfig, RoomInfo};
 use race_core::Input;
-use race_session::proto::{decode, encode, ToClient, PROTO_VERSION};
+use race_session::proto::{decode, encode, ToClient, ToHost, PROTO_VERSION};
 use race_session::{
     host_room, host_virtual_room, join_nearby, join_virtual, migration, ClientNetEvent, ClientSession,
     ClientTransport, HostAuthority, HostConfig, HostNetEvent, HostTransport, PeerKey, QuicClient, QuicHost,
@@ -446,4 +446,222 @@ fn the_new_message_needs_no_version_bump() {
     assert_eq!(bytes[0], 12, "appended last");
     let too_many = encode(&ToClient::NotSignedIn { seats: vec![1; 9] });
     assert!(decode::<ToClient>(&too_many).is_none());
+}
+
+// ─── peers that connect and never ask to play ───────────────────────────────
+
+/// A phone that connects and says nothing. `again`: it comes back each time it
+/// is let go, as the same phone.
+struct Silent {
+    id: Identity,
+    link: Option<QuicClient>,
+    again: bool,
+    /// When it was in, and when that ended.
+    up: Option<Instant>,
+    held: Vec<Duration>,
+    turned_away: usize,
+}
+
+impl Silent {
+    fn new(again: bool) -> Silent {
+        Silent { id: Identity::ephemeral(), link: None, again, up: None, held: Vec::new(), turned_away: 0 }
+    }
+    fn dial(&mut self, net: &NetConfig, room: &LanRoom) {
+        self.link = Some(join_nearby(net, &self.id, room));
+    }
+    fn poll(&mut self, net: &NetConfig, room: &LanRoom) {
+        let mut over = false;
+        while let Some(event) = self.link.as_mut().and_then(|l| l.poll()) {
+            match event {
+                ClientNetEvent::Connected { .. } => self.up = Some(Instant::now()),
+                ClientNetEvent::Disconnected { .. } => over = true,
+                ClientNetEvent::Failed(_) => { self.turned_away += 1; over = true; }
+                _ => {}
+            }
+        }
+        if over {
+            self.link = None;
+            self.held.extend(self.up.take().map(|at| at.elapsed()));
+            if self.again { self.dial(net, room); }
+        }
+    }
+    fn is_in(&self) -> bool {
+        self.up.is_some()
+    }
+}
+
+/// Seven phones that connect, say nothing and keep coming back do not keep out
+/// one who is signed in, then or later, and none of them is banned.
+#[test]
+fn silent_phones_cannot_keep_a_signed_in_player_out() {
+    let net = cfg();
+    let link = Link(Arc::new(Mutex::new(host_room(&net, &Identity::ephemeral(), "Guests"))));
+    link.0.lock().unwrap().set_nearby_guests(true);
+    open(&mut link.0.lock().unwrap());
+    let room = listed(&link.0.lock().unwrap());
+    let mut host = HostAuthority::new(Box::new(link.clone()), HostConfig { bots: 0, auto_start: false, ..HostConfig::default() });
+    let mut silent: Vec<Silent> = (0..7).map(|i| Silent::new(i % 2 == 0)).collect();
+    for s in &mut silent {
+        s.dial(&net, &room);
+    }
+    let start = Instant::now();
+    let mut players: Vec<ClientSession> = Vec::new();
+    let mut last_join = start;
+    while host.human_count() < 3 {
+        let now = start.elapsed().as_millis() as u64;
+        host.update(now);
+        for s in &mut silent {
+            s.poll(&net, &room);
+        }
+        for p in &mut players {
+            p.update(now, Input::default());
+            assert!(!p.phase().is_dead(), "{now} ms: a signed-in player was kept out: {:?}", p.phase());
+        }
+        // The room is full at first; then one signed-in player every few seconds.
+        if host.human_count() == players.len() && last_join.elapsed() > Duration::from_secs(5) {
+            last_join = Instant::now();
+            players.push(ClientSession::new(Box::new(join_nearby(&net, &approved(), &room)), "Signed", 0));
+        }
+        assert!(start.elapsed() < WAIT, "{} of 3 players seated", host.human_count());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(silent.iter().all(|s| !s.held.is_empty()), "every silent phone was let go");
+    assert!(silent.iter().flat_map(|s| &s.held).all(|h| *h < Duration::from_secs(14)));
+    // Not a ban: one of them asks to play, and is seated.
+    let one = silent.pop().unwrap().id;
+    drop(silent);
+    let mut guest = ClientSession::new(Box::new(join_nearby(&net, &one, &room)), "Back", 0);
+    while host.human_count() < 4 {
+        let now = start.elapsed().as_millis() as u64;
+        host.update(now);
+        for p in players.iter_mut().chain([&mut guest]) {
+            p.update(now, Input::default());
+        }
+        assert!(!guest.phase().is_dead(), "{:?}", guest.phase());
+        assert!(start.elapsed() < WAIT, "the phone that was let go never got back in");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+/// The clock on a silent peer runs in every phase, and is not the game's: here
+/// the game's stands still once the phase is reached.
+#[test]
+fn a_silent_phone_is_let_go_in_every_phase() {
+    use race_core::RacePhase;
+    use race_session::transport::{LoopClock, LoopbackConfig, LoopbackHub, MuxHostTransport};
+    use race_session::HostPhase;
+    let run = |what: &'static str, there: fn(&HostAuthority) -> bool| {
+        let net = cfg();
+        let mut quic = host_room(&net, &Identity::ephemeral(), "Guests");
+        quic.set_nearby_guests(true);
+        open(&mut quic);
+        let room = listed(&quic);
+        let (clock, time) = LoopClock::manual();
+        let hub = LoopbackHub::new(clock, 1);
+        let mux = MuxHostTransport::new(hub.host(), Box::new(quic));
+        let mut own = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Host", 0);
+        let mut host = HostAuthority::new(Box::new(mux), HostConfig { bots: 3, laps: 1, auto_start: false, ..HostConfig::default() });
+        let (mut now, start) = (0, Instant::now());
+        let mut silent = Silent::new(false);
+        silent.dial(&net, &room);
+        let mut step = |host: &mut HostAuthority, silent: &mut Silent, by: u64| {
+            now += by;
+            time.store(now, std::sync::atomic::Ordering::Relaxed);
+            host.update(now);
+            own.update(now, Input::default());
+            silent.poll(&net, &room);
+            now
+        };
+        while !(silent.is_in() && host.human_count() == 1) {
+            step(&mut host, &mut silent, 1);
+            assert!(start.elapsed() < WAIT, "{what}: never set up");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if what != "lobby" {
+            let at = step(&mut host, &mut silent, 1);
+            assert!(host.start_race(at), "{what}: the race starts");
+        }
+        while !there(&host) {
+            step(&mut host, &mut silent, 16);
+            assert!(silent.is_in(), "{what}: let go too early (a slow machine fails here)");
+        }
+        while silent.is_in() {
+            step(&mut host, &mut silent, 0);
+            assert!(start.elapsed() < WAIT, "{what}: a silent phone kept its place");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(there(&host), "{what}: still there");
+        assert_eq!(host.human_count(), 1, "{what}");
+        assert!(silent.held[0] > Duration::from_secs(8) && silent.held[0] < Duration::from_secs(20), "{what}: {:?}", silent.held);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| run("lobby", |h| h.phase() == HostPhase::Lobby));
+        s.spawn(|| run("countdown", |h| h.world().is_some_and(|w| w.phase == RacePhase::Countdown)));
+        s.spawn(|| run("race", |h| h.phase() == HostPhase::Racing && h.world().is_some_and(|w| w.phase == RacePhase::Racing)));
+        s.spawn(|| run("results", |h| h.phase() == HostPhase::Results));
+    });
+}
+
+/// The same at a virtual (Bluetooth) door, for a phone that never says hello.
+/// One that does is the game's to seat or keep waiting: the door leaves it be.
+#[test]
+fn a_virtual_door_lets_go_of_the_silent_and_not_of_those_who_asked() {
+    let net = cfg();
+    let (radio, links) = decented_net::virtual_link_queue(8);
+    let mut host = host_virtual_room(&net, &Identity::ephemeral(), "Guests", links);
+    host.set_nearby_guests(true);
+    open(&mut host);
+    let dial = |host: &mut QuicHost| {
+        let (mine, theirs) = decented_net::virtual_pair("guest", "host", 256);
+        radio.try_send(theirs).expect("the host takes the link");
+        let mut client = join_virtual(&net, &Identity::ephemeral(), mine);
+        let peer = seated(host, &mut client);
+        (peer, client)
+    };
+    let (quiet, _held) = dial(&mut host);
+    let (asked, mut asking) = dial(&mut host);
+    asking.send_reliable(encode(&ToHost::Hello { proto: PROTO_VERSION, name: "Guest".into(), character: 0 }));
+    let (start, mut gone) = (Instant::now(), Vec::new());
+    while start.elapsed() < Duration::from_secs(16) {
+        while let Some(event) = host.poll() {
+            if let HostNetEvent::Left { peer } = event {
+                gone.push(peer);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(gone, [quiet]);
+    assert!(host.is_guest(asked));
+}
+
+/// Who is waiting at the door is link state. A room's checkpoint is the same
+/// bytes as before the door kept that list.
+#[test]
+fn a_room_with_a_silent_phone_has_the_same_checkpoint_bytes() {
+    let net = cfg();
+    let mut quic = host_room(&net, &Identity::ephemeral(), "Guests");
+    quic.set_nearby_guests(true);
+    open(&mut quic);
+    let room = listed(&quic);
+    let cfg = || HostConfig { seed: 7, bots: 3, ..HostConfig::default() };
+    let mut plain = HostAuthority::new(Box::new(race_session::NullHostTransport), cfg());
+    let mut host = HostAuthority::new(Box::new(quic), cfg());
+    let mut silent = Silent::new(false);
+    silent.dial(&net, &room);
+    let start = Instant::now();
+    while !silent.is_in() {
+        host.update(1);
+        silent.poll(&net, &room);
+        assert!(start.elapsed() < WAIT);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for t in 1..40 {
+        plain.update(t * 16);
+        host.update(t * 16);
+    }
+    let bytes = |h: &HostAuthority| migration::checkpoint(h).unwrap().1;
+    assert_eq!(bytes(&host), bytes(&plain));
+    // The size and sum this lobby had before guests existed.
+    let sum = bytes(&host).iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ *x as u64).wrapping_mul(0x100000001b3));
+    assert_eq!((bytes(&host).len(), sum), (235, 0x088f1b902483db92));
 }
