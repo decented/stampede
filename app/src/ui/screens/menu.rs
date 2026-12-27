@@ -170,14 +170,16 @@ impl Screen for MenuScreen {
                 row(2, 0, row_h),
                 row(2, 1, row_h),
             ];
+            // Half a narrow screen holds a short line only.
+            let brief = |long: &'static str, short: &'static str| if portrait { short } else { long };
             let items: [(&str, Btn, &str); 7] = [
                 ("menu-race", Btn::primary("Race").icon(Icon::Flag).sub("Quick Race, Cups, Time Trial, Battle").size(32.0), "race"),
                 ("menu-chal", Btn::new("Challenges").icon(Icon::Medal).sub(&chal_sub), "chal"),
                 ("menu-multi", Btn::new("Multiplayer").icon(Icon::Globe).sub("Host, join or nearby"), "multi"),
-                ("menu-train", Btn::new("Training").icon(Icon::Wheel).sub("Paddock drills & track lessons"), "train"),
+                ("menu-train", Btn::new("Training").icon(Icon::Wheel).sub(brief("Paddock drills & track lessons", "Drills & lessons")), "train"),
                 ("menu-garage", Btn::new("Garage").icon(Icon::Ostrich).sub("Pick your ostrich"), "garage"),
-                ("menu-settings", Btn::new("Settings").icon(Icon::Gear).sub("Steering, camera & sound"), "settings"),
-                ("menu-tracks", Btn::new("My Tracks").icon(Icon::Flag).sub("Draw, run or drive your own"), "tracks"),
+                ("menu-settings", Btn::new("Settings").icon(Icon::Gear).sub(brief("Steering, camera & sound", "Camera & sound")), "settings"),
+                ("menu-tracks", Btn::new("My Tracks").icon(Icon::Flag).sub(brief("Draw, run or drive your own", "Draw your own")), "tracks"),
             ];
             for (i, (salt, btn, tag)) in items.iter().enumerate() {
                 let e = widgets::enter(t, i);

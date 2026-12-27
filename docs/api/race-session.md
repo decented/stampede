@@ -90,7 +90,12 @@ or invite refuses it even when the code resolves on the same Wi-Fi.
 
 The host lists the seats of guests in `ToClient::NotSignedIn` (index 12) after
 the lobby whenever they change; `ClientSession::not_signed_in(seat)` reads it. An
-older app drops the message, so `PROTO_VERSION` stays 12. Arming a backup is
+older app drops the message, so `PROTO_VERSION` stays 12. It is only the host's
+word, for drawing: whether a joiner accepts an unapproved host, and whether its
+session outlives its own approval, depend on how it dialled and nothing else.
+`ClientSession` passes every name it hands the app through `proto::shown_name`,
+which takes out ticks, badges and other symbols and anything invisible, so a
+typed name cannot look verified. Names on the wire are unchanged. Arming a backup is
 refused while anyone in the room, the host included, is a guest.
 
 `host_with_local_player` joins the host's own player through a zero-latency

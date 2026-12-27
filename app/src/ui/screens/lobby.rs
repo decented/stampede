@@ -31,6 +31,8 @@ pub struct LobbyScreen {
     open_host: bool,
     /// Holds back the card for a short wait for the backup.
     mig_delay: migration::BehindDelay,
+    /// Has the player been told [`SEATED_AS_GUEST`]?
+    told_guest: bool,
     /// The slot held a session at some point (it is gone now: leave).
     had_session: bool,
     /// The character last sent to the host (not resent every frame).
@@ -80,7 +82,7 @@ impl LobbyScreen {
 
     /// The lobby of the session in the app's slot.
     pub fn new() -> LobbyScreen {
-        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None }
+        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None }
     }
 
     /// The lobby of `s`, which it puts in the slot on its first frame.
@@ -249,6 +251,8 @@ pub fn character_chip(p: &Painter, c: egui::Pos2, r: f32, character: u8) {
 /// Under the name of someone playing without My Signet. A plain fact: the name
 /// is only what they typed.
 pub const NOT_SIGNED_IN: &str = "not signed in";
+/// Told once to a signed-in player whose approval this room's host could not check.
+pub const SEATED_AS_GUEST: &str = "The host couldn't check your sign-in, so you're racing as a guest.";
 /// The room's status for a host who is not signed in.
 pub const NEARBY_SIGNED_OUT: &str = "Nearby only. Sign in to play online.";
 
@@ -440,6 +444,10 @@ impl Screen for LobbyScreen {
             return Transition::None;
         }
         self.had_session = true;
+        if !self.told_guest && ctx.profile.persona.is_some() && ctx.online.with(|s| s.seated_as_guest()) == Some(true) {
+            self.told_guest = true;
+            ctx.say(SEATED_AS_GUEST);
+        }
         let attire = crate::ui::progress::attire(ctx.profile, ctx.profile.character);
         let (want_char, sent) = (ctx.profile.character.min(7), self.sent_char);
         let autoready = crate::dev::var_set("STAMPEDE_AUTOREADY") && self.t > 1.0;
@@ -594,11 +602,19 @@ impl Screen for LobbyScreen {
             let orect = Rect::from_min_size(pos2(left.left(), by), vec2(ow, bar_h));
             widgets::staged(ui, widgets::enter(t, 5), vec2(0.0, 20.0), |ui, off| {
                 let r = orect.translate(off);
-                if widgets::button(ui, r, "lobby-ostrich", &Btn::new(ch_def.name).size(16.0)).clicked() {
+                // Too narrow for both words side by side: "change" goes underneath.
+                let narrow = r.width() < 136.0;
+                let mut btn = Btn::new(ch_def.name).size(16.0);
+                if narrow {
+                    btn = btn.sub("change");
+                }
+                if widgets::button(ui, r, "lobby-ostrich", &btn).clicked() {
                     acts.push(Act::Ostrich);
                 }
                 widgets::chip(ui.painter(), pos2(r.left() + 18.0, r.center().y), 8.0, from_f3(ch_def.body));
-                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "change", theme::ui_bold(10.0), theme::TEXT_DIM);
+                if !narrow {
+                    ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "change", theme::ui_bold(10.0), theme::TEXT_DIM);
+                }
             });
             let start_w = if is_host { 104.0 } else { 0.0 };
             let rrect = Rect::from_min_max(pos2(orect.right() + S2, by), pos2(left.right() - if is_host { start_w + S2 } else { 0.0 }, by + bar_h));

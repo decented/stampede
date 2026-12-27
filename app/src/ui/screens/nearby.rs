@@ -19,7 +19,7 @@ use crate::ui::widgets::{self, Btn, S2, S3};
 use crate::ui::{feedback, theme};
 use decented_net::{LanBrowser, LanRoom};
 use egui::{pos2, vec2, Align2, Rect, Stroke};
-use race_session::HostConfig;
+use race_session::{proto::shown_name, HostConfig};
 
 /// Who can walk in, said where a game is hosted.
 pub const ANYONE_HERE: &str = "Anyone on this Wi-Fi can join a game you host.";
@@ -206,8 +206,9 @@ impl Screen for NearbyScreen {
                         let rr = Rect::from_center_size(r.center(), r.size() * scale);
                         widgets::panel(&clip, rr, 18.0);
                         icons::draw(&clip, Icon::Nearby, pos2(rr.left() + 34.0, rr.center().y), 30.0, theme::SAND);
-                        let name_size = art::fit_size(&clip, &room.name, theme::title, 21.0, rr.width() - 210.0);
-                        clip.text(pos2(rr.left() + 66.0, rr.center().y - 10.0), Align2::LEFT_CENTER, &room.name, theme::title(name_size), theme::TEXT);
+                        let room_name = shown_name(&room.name);
+                        let name_size = art::fit_size(&clip, &room_name, theme::title, 21.0, rr.width() - 210.0);
+                        clip.text(pos2(rr.left() + 66.0, rr.center().y - 10.0), Align2::LEFT_CENTER, &room_name, theme::title(name_size), theme::TEXT);
                         clip.text(pos2(rr.left() + 66.0, rr.center().y + 13.0), Align2::LEFT_CENTER, format!("{}  \u{b7}  {}", online::spaced_code(&room.code), room.addr.ip()), theme::ui_medium(11.5), theme::TEXT_DIM);
                         let count = format!("{}/{}", room.player_count, room.max_players);
                         clip.text(pos2(rr.right() - 100.0, rr.center().y), Align2::RIGHT_CENTER, count, theme::numbers(22.0), if full { theme::LASER } else { theme::GOLD });
@@ -297,7 +298,7 @@ impl Screen for NearbyScreen {
                 match OnlineSession::join_nearby(ctx.data_dir, room, ctx.profile.shown_name(), ctx.profile.character) {
                     Ok(s) => {
                         self.stop(ctx);
-                        return Transition::Replace(Box::new(JoinScreen::connecting(s, &room.name)));
+                        return Transition::Replace(Box::new(JoinScreen::connecting(s, &shown_name(&room.name))));
                     }
                     Err(e) => ctx.say(e),
                 }

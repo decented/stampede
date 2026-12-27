@@ -362,7 +362,7 @@ impl Engine {
         account.tick(self.svc.platform.as_mut());
         let allowed = account.online_allowed();
         // The persona's name stands in for the typed one, and never replaces it.
-        self.svc.profile.persona = account.name().filter(|_| allowed).map(|name| race_session::proto::sanitize_name(&name, "Rider"));
+        self.svc.profile.persona = account.name().filter(|_| allowed).map(|name| race_session::proto::sanitize_name(&race_session::proto::shown_name(&name), "Rider"));
         if allowed {
             return;
         }

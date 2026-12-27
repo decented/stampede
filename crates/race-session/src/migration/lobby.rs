@@ -209,7 +209,7 @@ fn guest_name(host: &HostAuthority, network: &QuicHost) -> Option<String> {
     host.humans
         .iter()
         .find(|h| if h.host { host.own_guest() } else { network.is_guest(h.peer) })
-        .map(|h| h.name.clone())
+        .map(|h| crate::proto::shown_name(&h.name))
 }
 
 fn needs_sign_in(name: &str) -> String {

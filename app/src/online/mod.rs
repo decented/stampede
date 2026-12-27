@@ -779,7 +779,16 @@ impl OnlineSession {
         if seat.bot {
             return false;
         }
+        if !self.nearby && !seat.host && self.me().my_seat() == Some(seat.id) {
+            // This phone went online with its approval: no host's word changes that.
+            return false;
+        }
         self.me().not_signed_in(seat.id) || (seat.host && self.host_unproven())
+    }
+
+    /// This phone's player is in someone else's nearby room as a guest.
+    pub fn seated_as_guest(&self) -> bool {
+        !self.is_host() && self.me().my_lobby_seat().is_some_and(|seat| self.not_signed_in(seat))
     }
 
     /// Connected to a host who showed no valid approval (only a nearby one can be).

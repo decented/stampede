@@ -763,7 +763,11 @@ impl ClientSession {
                     self.phase = ClientPhase::Lobby;
                 }
             }
-            ToClient::Lobby(v) => {
+            ToClient::Lobby(mut v) => {
+                // Names are other people's typing: this copy is only drawn.
+                for seat in &mut v.seats {
+                    seat.name = proto::shown_name(&seat.name);
+                }
                 if (v.track == TrackId::Custom) != v.custom.is_some() || (v.battle.is_some() && v.custom.is_some()) {
                     self.track_error = Some("The host sent an inconsistent track selection.".into());
                     return;
@@ -900,10 +904,13 @@ impl ClientSession {
         }
     }
 
-    fn on_race_start(&mut self, config: race_core::RaceConfig, custom: Option<u64>, start_host_ms: u64, you: usize, race_no: u8) {
+    fn on_race_start(&mut self, mut config: race_core::RaceConfig, custom: Option<u64>, start_host_ms: u64, you: usize, race_no: u8) {
         // `World::new` keeps at most 8 racers: check against the world built.
         if you >= config.racers.len().min(proto::MAX_SEATS) {
             return;
+        }
+        for racer in &mut config.racers {
+            racer.name = proto::shown_name(&racer.name);
         }
         let world = if config.track == TrackId::Custom {
             let selected = custom.and_then(|hash| self.custom.as_ref().filter(|t| t.hash == hash));

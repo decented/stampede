@@ -308,6 +308,72 @@ fn a_guest_joins_a_signed_in_host_and_protect_says_why_not() {
     assert!(host.phone.slot().with(|s| s.reopen_nearby().err()).flatten() == Some(needs_sign_in("Guest")));
 }
 
+/// A host that calls everyone a guest, whatever they sent.
+struct Dishonest(Box<dyn HostTransport>);
+
+impl HostTransport for Dishonest {
+    fn poll(&mut self) -> Option<race_session::HostNetEvent> {
+        self.0.poll()
+    }
+    fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        self.0.send_reliable(peer, bytes)
+    }
+    fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) {
+        self.0.send_lossy(peer, bytes)
+    }
+    fn kick(&mut self, peer: PeerKey) {
+        self.0.kick(peer)
+    }
+    fn set_open(&mut self, open: bool) {
+        self.0.set_open(open)
+    }
+    fn set_open_keeping_token(&mut self, open: bool) {
+        self.0.set_open_keeping_token(open)
+    }
+    fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
+        self.0.rtt_ms(peer)
+    }
+    fn guest(&self, _peer: PeerKey) -> bool {
+        true
+    }
+    fn shutdown(&mut self) {
+        self.0.shutdown()
+    }
+}
+
+/// Nothing a host says loosens the rule for someone who joined online: they
+/// are no guest, and the session still ends with their approval. The same
+/// player joined from Nearby is told once that they race as a guest.
+#[test]
+fn a_dishonest_host_cannot_turn_an_online_player_into_a_guest() {
+    for nearby in [false, true] {
+        let clock = LoopClock::real();
+        let hub = LoopbackHub::new(clock.clone(), 5);
+        let mut host = HostAuthority::new(Box::new(Dishonest(Box::new(hub.host()))), HostConfig { auto_start: false, ..HostConfig::default() });
+        host.set_own_guest(true);
+        let me = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Ada \u{2713}", 1);
+        let mut s = OnlineSession::from_parts(me, None, clock.clone());
+        s.nearby = nearby;
+        let mut p = Own::signed_in("Typed", "Persona", Box::new(Root));
+        p.phone.open_lobby(s);
+        let t = Instant::now();
+        let seated = |p: &Own| p.phone.slot().with(|s| s.me().my_lobby_seat().is_some() && s.me().lobby().unwrap().seats.iter().any(|x| s.me().not_signed_in(x.id))).unwrap();
+        while !seated(&p) {
+            host.update(clock.now_ms());
+            p.frame();
+            assert!(t.elapsed() < Duration::from_secs(10 * WAIT_SLACK));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        p.run(60);
+        assert_eq!(p.phone.slot().with(|s| (s.seated_as_guest(), s.needs_approval())), Some((nearby, !nearby)));
+        assert_eq!(p.phone.engine.svc.toast.as_ref().is_some_and(|t| t.text == crate::ui::screens::lobby::SEATED_AS_GUEST), nearby);
+        assert!(p.shows("Ada"), "the name is drawn without its tick");
+        account::tests::sign_out(p.phone.engine.svc.account.as_mut().unwrap());
+        p.run(60);
+        assert_eq!(p.has_session(), nearby);
+    }
+}
+
 /// The approval goes while people play. A game on the same Wi-Fi goes on with
 /// this phone's player as a guest; one with a room code ends.
 #[test]
