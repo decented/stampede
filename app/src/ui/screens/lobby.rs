@@ -609,7 +609,7 @@ impl Screen for LobbyScreen {
             },
             asking: match &self.sample_bt {
                 Some(asking) => asking.clone(),
-                None => s.pending_joiners().split_first().map(|(p, rest)| Asking { peer: p.peer, name: p.name.clone(), signed_in: s.pending_signed_in(p.peer), more: rest.len() }),
+                None => s.pending_joiners().split_first().map(|(p, rest)| Asking { peer: p.peer, name: race_session::proto::shown_name(&p.name), signed_in: s.pending_signed_in(p.peer), more: rest.len() }),
             },
         }) else {
             // No session yet (a room being opened on the first frame): just the page.

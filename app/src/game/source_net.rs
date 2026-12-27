@@ -152,7 +152,8 @@ impl RaceSource for NetRace {
             let rtt = s.rtt_ms();
             NetStatus { rtt_ms: rtt, quality: online::quality(rtt), lost: s.dead_reason(), waiting: s.me().results().is_none() && finished, host: s.is_host(), notice: s.me().notice() }
         });
-        Some(st.unwrap_or_default())
+        // No room any more: `exit_transition` has nothing to say and goes to the menu.
+        Some(st.unwrap_or_else(|| NetStatus { lost: Some(String::new()), ..NetStatus::default() }))
     }
 
     fn pauses_sim(&self) -> bool {

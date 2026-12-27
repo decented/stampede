@@ -326,7 +326,7 @@ question), `platform/ble*.rs` and, in Java, `BtBridge` and `Framing`.
   process, so it is for looking at the screens; two phones are played by the tests in
   `online/tests/bluetooth.rs`.
 - Leaving a room closes both doors. `Router` never stays on a screen of a room that has
-  gone: if a `PopTo` finds only such a screen, it goes Home.
+  gone: if a `Pop` or a `PopTo` would leave only such a screen, it goes Home.
 
 `QuicHost` checks peer admission and expiry; `QuicClient` checks its host
 before reporting a connection (see "Who may join" in

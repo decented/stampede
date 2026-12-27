@@ -3,18 +3,21 @@
 //! a slow radio link. The radio is Fray's in-memory virtual link; nothing here
 //! says how a phone's own radio behaves.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use decented_net::{Identity, LanRoom, NetConfig, VirtualLink, VirtualLinkSender};
 use race_core::{bot_input, BotLevel, Input, RacePhase, TrackId};
 use race_session::host::{HOST_NO_ANSWER, HOST_SAID_NO};
 use race_session::proto::{encode, ToClient, ToHost, PROTO_VERSION};
+use race_session::transport::LoopbackClient;
 use race_session::{
     host_room, host_virtual_room, is_bluetooth_peer, join_nearby, join_virtual, migration, BluetoothStatus,
-    ClientNetEvent, ClientPhase, ClientSession, ClientTransport, HostAuthority, HostConfig, HostLink, HostNetEvent, HostPhase,
-    HostTransport, KeepPass, LinkPath, QuicClient, Radio, APP_TAG, MAX_BLUETOOTH_PLAYERS,
+    ClientNetEvent, ClientPhase, ClientSession, ClientStats, ClientTransport, HostAuthority, HostConfig, HostLink, HostNetEvent, HostPhase,
+    HostTransport, KeepPass, LinkPath, LoopClock, LoopbackConfig, LoopbackHub, QuicClient, Radio, APP_TAG, MAX_BLUETOOTH_PLAYERS,
 };
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -533,14 +536,33 @@ struct Air {
     free_at: tokio::sync::Mutex<tokio::time::Instant>,
     bits_per_s: f64,
     delay: Duration,
-    /// Bits sent, host to joiners and back.
-    sent: [std::sync::atomic::AtomicU64; 2],
+    /// Bits and packets sent, host to joiners and back.
+    sent: [AtomicU64; 2],
+    packets: [AtomicU64; 2],
 }
 
 /// Bytes a radio adds to each packet: our length prefix and L2CAP's headers.
 const RADIO_HEADER: usize = 8;
 
 impl Air {
+    fn new(kbps: usize, delay: Duration) -> Arc<Air> {
+        Arc::new(Air {
+            free_at: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            bits_per_s: kbps as f64 * 1000.0,
+            delay,
+            sent: Default::default(),
+            packets: Default::default(),
+        })
+    }
+
+    fn bits(&self) -> [u64; 2] {
+        self.sent.each_ref().map(|n| n.load(Ordering::Relaxed))
+    }
+
+    fn packets(&self) -> [u64; 2] {
+        self.packets.each_ref().map(|n| n.load(Ordering::Relaxed))
+    }
+
     /// A link whose packets share this air, and wait their turn in a queue of `queue`.
     fn link(self: &Arc<Self>, rt: &tokio::runtime::Runtime, queue: usize) -> (VirtualLink, VirtualLink) {
         let (joiner, radio_a) = decented_net::virtual_pair("joiner", "host", queue);
@@ -560,7 +582,8 @@ impl Air {
                 while let Some(packet) = from.recv().await {
                     let mut free_at = air.free_at.lock().await;
                     let bits = ((packet.len() + RADIO_HEADER) * 8) as f64;
-                    air.sent[up].fetch_add(bits as u64, std::sync::atomic::Ordering::Relaxed);
+                    air.sent[up].fetch_add(bits as u64, Ordering::Relaxed);
+                    air.packets[up].fetch_add(1, Ordering::Relaxed);
                     // Counted on, not slept packet by packet: a timer is a millisecond coarse.
                     let gone = (*free_at).max(tokio::time::Instant::now()) + Duration::from_secs_f64(bits / air.bits_per_s);
                     *free_at = gone;
@@ -578,17 +601,361 @@ impl Air {
     }
 }
 
+/// How the race looked to one Bluetooth player, over the time watched.
+struct Seen {
+    racing: bool,
+    pace_ms: f64,
+    missing_percent: f64,
+    /// How far back the others are drawn.
+    back_ms: f64,
+    /// Share of frames with nothing newer to draw.
+    dry: f64,
+    says: String,
+}
+
+fn seen(c: &mut ClientSession, before: &ClientStats) -> Seen {
+    let n = c.net_collector().unwrap().summary();
+    let s = c.stats();
+    let gap = n.snapshot_gap_ms.unwrap();
+    let dry = (s.interp_starved_frames - before.interp_starved_frames) as f64 / (s.interp_frames - before.interp_frames).max(1) as f64;
+    Seen {
+        racing: *c.phase() == ClientPhase::Racing,
+        pace_ms: n.snapshot_expected_gap_ms,
+        missing_percent: n.snapshots_missing.percent(),
+        back_ms: f64::from(s.interp_delay_ms),
+        dry,
+        says: format!(
+            "rtt {:?} ms, snapshots {} missing {:.1}%, gap p50 {:.0} p95 {:.0} max {:.0} ms, others drawn {:.0} ms back, dry {:.1}%, worst correction {:.2} m",
+            c.rtt_ms(), n.snapshots, n.snapshots_missing.percent(), gap.p50, gap.p95, gap.max, s.interp_delay_ms, dry * 100.0, s.max_correction_m
+        ),
+    }
+}
+
+/// What we call playable. `starved`: the share of the host's ticks that had to guess an input.
+fn playable(players: &[Seen], starved: f64) -> Result<(), String> {
+    for p in players {
+        let ok = p.racing && (p.pace_ms - 200.0 / 3.0).abs() < 0.01 && p.missing_percent < 5.0 && p.back_ms < 300.0 && p.dry < 0.05;
+        if !ok {
+            return Err(p.says.clone());
+        }
+    }
+    if starved < 0.05 { Ok(()) } else { Err(format!("starved {starved}")) }
+}
+
+/// Bytes QUIC adds to one message, and an acknowledgement on its own. The
+/// simulated radio sends one of those for every packet, which is more than QUIC
+/// does: `the_simulated_radio_charges_no_less_than_quic_does` holds it to that.
+const QUIC_HEADER: usize = 32;
+const QUIC_ACK: usize = 40;
+/// Most of a message in one packet (the link's packets are 1,200 B).
+const QUIC_ROOM: usize = 1150;
+/// Packets waiting at each end of a link, and the lossy bytes waiting behind them.
+const RADIO_QUEUE: usize = 16;
+const LOSSY_QUEUE: usize = 2048;
+
+enum Sent {
+    /// Part of a reliable message, or all of it (the last part carries it).
+    Reliable(Option<Vec<u8>>),
+    Lossy(Vec<u8>),
+    Ack,
+}
+
+/// One end of a simulated link, and what is on its way out.
+#[derive(Default)]
+struct End {
+    /// With their size on the air.
+    waiting: VecDeque<(usize, Sent)>,
+    /// `(when, message, lossy)` for the other end to take.
+    arriving: VecDeque<(f64, Vec<u8>, bool)>,
+}
+
+impl End {
+    fn send(&mut self, bytes: Vec<u8>, lossy: bool) {
+        let size = |n: usize| n + QUIC_HEADER + RADIO_HEADER;
+        if lossy {
+            self.waiting.push_back((size(bytes.len()), Sent::Lossy(bytes)));
+            // What the radio has not taken yet is held to a length: the oldest goes.
+            loop {
+                let held = || self.waiting.iter().enumerate().skip(RADIO_QUEUE).filter_map(|(i, (_, s))| match s {
+                    Sent::Lossy(b) => Some((i, b.len())),
+                    _ => None,
+                });
+                if held().map(|(_, n)| n).sum::<usize>() <= LOSSY_QUEUE {
+                    break;
+                }
+                let oldest = held().next().unwrap().0;
+                self.waiting.remove(oldest);
+            }
+            return;
+        }
+        let parts = bytes.len().div_ceil(QUIC_ROOM).max(1);
+        for _ in 1..parts {
+            self.waiting.push_back((size(QUIC_ROOM), Sent::Reliable(None)));
+        }
+        let last = bytes.len() - (parts - 1) * QUIC_ROOM;
+        self.waiting.push_back((size(last), Sent::Reliable(Some(bytes))));
+    }
+}
+
+/// [`Air`] on a clock of its own, so a busy machine changes nothing: the same
+/// single channel, the same queues, and QUIC as sizes. No packet is lost.
+struct SimAir {
+    bits_per_ms: f64,
+    delay_ms: f64,
+    free_at: f64,
+    /// Host to joiner and joiner to host, for each link in turn.
+    ends: Vec<End>,
+    turn: usize,
+    bits: f64,
+    /// The longest any queue has been.
+    deepest: usize,
+}
+
+impl SimAir {
+    /// Send whatever has had its turn by `now`.
+    fn run(&mut self, now: f64) {
+        self.deepest = self.ends.iter().map(|e| e.waiting.len()).fold(self.deepest, usize::max);
+        while self.free_at < now {
+            let n = self.ends.len();
+            let Some(i) = (0..n).map(|k| (self.turn + k) % n).find(|&i| !self.ends[i].waiting.is_empty()) else {
+                self.free_at = now;
+                return;
+            };
+            self.turn = i + 1;
+            let (size, what) = self.ends[i].waiting.pop_front().unwrap();
+            let bits = (size * 8) as f64;
+            self.bits += bits;
+            self.free_at += bits / self.bits_per_ms;
+            let at = self.free_at + self.delay_ms;
+            match what {
+                Sent::Ack => continue,
+                Sent::Reliable(None) => {}
+                Sent::Reliable(Some(b)) => self.ends[i].arriving.push_back((at, b, false)),
+                Sent::Lossy(b) => self.ends[i].arriving.push_back((at, b, true)),
+            }
+            self.ends[i ^ 1].waiting.push_back((QUIC_ACK + RADIO_HEADER, Sent::Ack));
+        }
+    }
+
+    fn take(&mut self, end: usize, now: f64) -> Option<(Vec<u8>, bool)> {
+        let q = &mut self.ends[end].arriving;
+        q.front().is_some_and(|m| m.0 <= now).then(|| q.pop_front().unwrap()).map(|(_, b, lossy)| (b, lossy))
+    }
+}
+
+/// A joiner's end of a simulated link. It carries both directions: `inner` is
+/// instant, and everything through it waits here for the radio.
+struct SimLink {
+    inner: LoopbackClient,
+    air: Arc<Mutex<SimAir>>,
+    clock: Arc<AtomicU64>,
+    /// This link's two ends in `air`: host to joiner, then joiner to host.
+    down: usize,
+}
+
+impl SimLink {
+    fn new(hub: &LoopbackHub, air: &Arc<Mutex<SimAir>>, clock: &Arc<AtomicU64>) -> SimLink {
+        let ends = &mut air.lock().unwrap().ends;
+        ends.extend([End::default(), End::default()]);
+        SimLink { inner: hub.connect_via(LoopbackConfig::PERFECT, LinkPath::Bluetooth), air: air.clone(), clock: clock.clone(), down: ends.len() - 2 }
+    }
+
+    /// The radio's part, every millisecond: `poll` alone would leave the host's
+    /// words unsent until this phone's next frame.
+    fn carry(&mut self) -> Vec<ClientNetEvent> {
+        let now = self.clock.load(Ordering::Relaxed) as f64;
+        let mut air = self.air.lock().unwrap();
+        air.run(now);
+        let mut other = Vec::new();
+        while let Some(ev) = self.inner.poll() {
+            match ev {
+                ClientNetEvent::Reliable(b) => air.ends[self.down].send(b, false),
+                ClientNetEvent::Lossy(b) => air.ends[self.down].send(b, true),
+                ev => other.push(ev),
+            }
+        }
+        while let Some((b, lossy)) = air.take(self.down + 1, now) {
+            if lossy { self.inner.send_lossy(b) } else { self.inner.send_reliable(b) }
+        }
+        other
+    }
+}
+
+/// A [`SimLink`] shared by a session and the clock that drives it.
+struct Shared {
+    link: Arc<Mutex<SimLink>>,
+    events: Arc<Mutex<VecDeque<ClientNetEvent>>>,
+}
+
+impl ClientTransport for Shared {
+    fn poll(&mut self) -> Option<ClientNetEvent> {
+        if let Some(ev) = self.events.lock().unwrap().pop_front() {
+            return Some(ev);
+        }
+        let link = self.link.lock().unwrap();
+        let now = link.clock.load(Ordering::Relaxed) as f64;
+        let got = link.air.lock().unwrap().take(link.down, now);
+        got.map(|(b, lossy)| if lossy { ClientNetEvent::Lossy(b) } else { ClientNetEvent::Reliable(b) })
+    }
+    fn send_reliable(&mut self, bytes: Vec<u8>) {
+        let link = self.link.lock().unwrap();
+        link.air.lock().unwrap().ends[link.down + 1].send(bytes, false);
+    }
+    fn send_lossy(&mut self, bytes: Vec<u8>) {
+        let link = self.link.lock().unwrap();
+        link.air.lock().unwrap().ends[link.down + 1].send(bytes, true);
+    }
+    fn rtt_ms(&self) -> Option<u32> {
+        None
+    }
+    fn close(&mut self) {
+        self.link.lock().unwrap().inner.close();
+    }
+}
+
+/// A race of eight with `players` of them on one radio of `kbps`, 20 ms away:
+/// what each saw over `secs`, and the share of inputs the host had to guess.
+fn simulated_race(players: usize, kbps: usize, track: TrackId, secs: u64) -> Result<(), String> {
+    let (clock, t) = LoopClock::manual();
+    t.store(10_000, Ordering::Relaxed);
+    let hub = LoopbackHub::new(clock, 7);
+    let mut host = HostAuthority::new_headless(Box::new(hub.host()), HostConfig { bots: 8, laps: 3, track, auto_start: false, ..HostConfig::default() });
+    let air = Arc::new(Mutex::new(SimAir { bits_per_ms: kbps as f64, delay_ms: 20.0, free_at: 0.0, ends: Vec::new(), turn: 0, bits: 0.0, deepest: 0 }));
+    let mut phones: Vec<(ClientSession, Arc<Mutex<SimLink>>, Arc<Mutex<VecDeque<ClientNetEvent>>>)> = (0..players)
+        .map(|i| {
+            let link = Arc::new(Mutex::new(SimLink::new(&hub, &air, &t)));
+            let events = Arc::new(Mutex::new(VecDeque::new()));
+            let session = ClientSession::new(Box::new(Shared { link: link.clone(), events: events.clone() }), &format!("B{i}"), i as u8);
+            (session, link, events)
+        })
+        .collect();
+    // 60 frames a second on every phone, none in step with another.
+    let run = |host: &mut HostAuthority, phones: &mut Vec<(ClientSession, Arc<Mutex<SimLink>>, _)>, ms: u64| {
+        for _ in 0..ms {
+            let now = t.fetch_add(1, Ordering::Relaxed) + 1;
+            let frame = |phase: u64| (now + phase) * 60 / 1000 != (now + phase - 1) * 60 / 1000;
+            if frame(0) {
+                host.update(now);
+            }
+            for (i, (c, link, events)) in phones.iter_mut().enumerate() {
+                let events: &Arc<Mutex<VecDeque<ClientNetEvent>>> = events;
+                events.lock().unwrap().extend(link.lock().unwrap().carry());
+                if frame(5 * (i as u64 + 1)) {
+                    let input = pilot(c);
+                    c.update(now, input);
+                }
+            }
+        }
+    };
+    run(&mut host, &mut phones, 1000);
+    while let Some(p) = host.pending_joiners().first().map(|p| p.peer) {
+        assert!(host.accept_pending(p));
+    }
+    run(&mut host, &mut phones, 4000);
+    assert_eq!(host.bluetooth_players(), players);
+    assert!(phones.iter().all(|(c, ..)| in_lobby(c) && c.clock_offset_ms().is_some()));
+    assert!(host.start_race(t.load(Ordering::Relaxed)));
+    run(&mut host, &mut phones, 6000);
+    phones.iter_mut().for_each(|(c, ..)| c.record_net());
+    let (ticks, starved, bits) = (host.stats().ticks, host.stats().starved_ticks, air.lock().unwrap().bits);
+    air.lock().unwrap().deepest = 0;
+    let before: Vec<ClientStats> = phones.iter().map(|(c, ..)| c.stats().clone()).collect();
+    run(&mut host, &mut phones, secs * 1000);
+    let share = (host.stats().starved_ticks - starved) as f64 / ((host.stats().ticks - ticks) * players as u64) as f64;
+    let players: Vec<Seen> = phones.iter_mut().zip(&before).map(|((c, ..), b)| seen(c, b)).collect();
+    let used = (air.lock().unwrap().bits - bits) / (secs * 1000) as f64;
+    let deepest = air.lock().unwrap().deepest;
+    eprintln!("{} players on {kbps} kbit/s, {track:?}: {used:.0} kbit/s used, {deepest} packets waiting at most, host starved {:.2}% of inputs", players.len(), share * 100.0);
+    for p in &players {
+        eprintln!("  {}", p.says);
+    }
+    // A phone drops what its queue cannot hold: a playable race never fills it.
+    playable(&players, share).and(if deepest < RADIO_QUEUE { Ok(()) } else { Err(format!("{deepest} packets waiting")) })
+}
+
 /// As many Bluetooth players as a room takes, eight racers, one radio at the
 /// speed the cap was worked out from (docs/api/race-session.md): the race
-/// stays playable. It runs in real time.
+/// stays playable. On a simulated clock, so the machine's load has no part in it.
 #[test]
 fn a_full_race_on_one_slow_radio_stays_playable() {
+    for track in [TrackId::Savanna, TrackId::Dune] {
+        assert_eq!(simulated_race(MAX_BLUETOOTH_PLAYERS, 500, track, 30), Ok(()));
+    }
+    // The limits can tell: a radio a fifth slower is not enough for as many.
+    assert!(simulated_race(MAX_BLUETOOTH_PLAYERS, 400, TrackId::Savanna, 12).is_err());
+}
+
+/// The simulated radio stands on these sizes. Real QUIC over a real relay, at a
+/// race's pace and sizes: it must never cost more than the simulation charges.
+/// Bytes and packets only, so a slow machine does not matter.
+#[test]
+fn the_simulated_radio_charges_no_less_than_quic_does() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let air = Air::new(1_000_000, Duration::from_millis(20));
+    let net = cfg();
+    let (radio, links) = decented_net::virtual_link_queue(4);
+    let mut door = host_virtual_room(&net, &Identity::ephemeral(), "Bluetooth game", links);
+    door.set_nearby_guests(true);
+    let (mine, theirs) = air.link(&rt, RADIO_QUEUE);
+    radio.try_send(theirs).unwrap();
+    let mut client = join_virtual(&net, &Identity::ephemeral(), mine);
+    let t = Instant::now();
+    let (mut peer, mut linked) = (None, false);
+    while peer.is_none() || !linked {
+        if let Some(HostNetEvent::Joined { peer: p, .. }) = door.poll() {
+            peer = Some(p);
+        }
+        linked |= matches!(client.poll(), Some(ClientNetEvent::Connected { .. }));
+        assert!(t.elapsed() < WAIT, "never linked");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let (bits, packets) = (air.bits(), air.packets());
+    let (mut messages, mut payload, mut heard) = ([0u64; 2], [0u64; 2], 0);
+    for tick in 0..600u32 {
+        let mut say = |up: usize, n: usize| {
+            messages[up] += 1;
+            payload[up] += n as u64;
+            vec![7u8; n]
+        };
+        if tick % 4 == 0 {
+            door.send_lossy(peer.unwrap(), say(0, 833));
+        }
+        if tick % 2 == 0 {
+            client.send_lossy(say(1, 26));
+        }
+        while let Some(ev) = door.poll() {
+            heard += u64::from(matches!(ev, HostNetEvent::Lossy { .. }));
+        }
+        client.poll();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    while let Some(ev) = door.poll() {
+        heard += u64::from(matches!(ev, HostNetEvent::Lossy { .. }));
+    }
+    let real = [0, 1].map(|i| (air.bits()[i] - bits[i]) / 8);
+    let count = [0, 1].map(|i| air.packets()[i] - packets[i]);
+    let ack = (QUIC_ACK + RADIO_HEADER) as u64;
+    let charged = [0, 1].map(|i| payload[i] + messages[i] * (QUIC_HEADER + RADIO_HEADER) as u64 + messages[1 - i] * ack);
+    eprintln!("{messages:?} messages, {payload:?} B; on the air {real:?} B in {count:?} packets; the simulation charges {charged:?} B");
+    assert_eq!(heard, messages[1], "nothing was held back or dropped");
+    assert!(count[0] >= messages[0] && real[0] >= payload[0]);
+    assert!(real[0] <= charged[0] && real[1] <= charged[1]);
+}
+
+/// The same race over real QUIC, in real time, for figures and for checking the
+/// simulation by hand on a quiet machine: `cargo test ... -- --ignored`.
+/// `BT_PLAYERS`, `BT_KBPS` and `BT_QUEUE` try other radios.
+#[test]
+#[ignore = "real time: needs a quiet machine"]
+fn a_full_race_on_one_slow_radio_in_real_time() {
     let env = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let players = env("BT_PLAYERS", MAX_BLUETOOTH_PLAYERS);
     let kbps = env("BT_KBPS", 500);
-    let queue = env("BT_QUEUE", 16);
+    let queue = env("BT_QUEUE", RADIO_QUEUE);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let air = Arc::new(Air { free_at: tokio::sync::Mutex::new(tokio::time::Instant::now()), bits_per_s: kbps as f64 * 1000.0, delay: Duration::from_millis(20), sent: Default::default() });
+    let air = Air::new(kbps, Duration::from_millis(20));
     let mut room = Room::new(approved(), HostConfig { bots: 8, laps: 3, track: TrackId::Savanna, auto_start: false, ..HostConfig::default() });
     let mut clients: Vec<ClientSession> = Vec::new();
     for i in 0..players {
@@ -611,30 +978,17 @@ fn a_full_race_on_one_slow_radio_stays_playable() {
     }
     let (ticks, starved) = (room.host.stats().ticks, room.host.stats().starved_ticks);
     let before: Vec<_> = all.iter().map(|c| c.stats().clone()).collect();
-    let bits = || air.sent.each_ref().map(|b| b.load(std::sync::atomic::Ordering::Relaxed));
-    let sent = bits();
+    let sent = air.bits();
     race(&mut room, &mut all, Duration::from_secs(12), |_, _| false);
-    let each = |i: usize| (bits()[i] - sent[i]) as f64 / 12_000.0 / players as f64;
+    let each = |i: usize| (air.bits()[i] - sent[i]) as f64 / 12_000.0 / players as f64;
     eprintln!("on the air, each player: {:.0} kbit/s down, {:.0} up", each(0), each(1));
     let share = (room.host.stats().starved_ticks - starved) as f64 / ((room.host.stats().ticks - ticks) * players as u64) as f64;
     eprintln!("{players} players on {kbps} kbit/s, queue {queue}: host starved {:.2}% of inputs", share * 100.0);
-    for (c, b) in all.iter_mut().zip(&before) {
-        let s = c.stats().clone();
-        let n = c.net_collector().unwrap().summary();
-        let gap = n.snapshot_gap_ms.unwrap();
-        let frames = (s.interp_frames - b.interp_frames).max(1);
-        let dry = (s.interp_starved_frames - b.interp_starved_frames) as f64 / frames as f64;
-        eprintln!(
-            "  rtt {:?} ms, snapshots {} missing {:.1}%, gap p50 {:.0} p95 {:.0} max {:.0} ms, others drawn {:.0} ms back, dry {:.1}%, worst correction {:.2} m",
-            c.rtt_ms(), n.snapshots, n.snapshots_missing.percent(), gap.p50, gap.p95, gap.max, s.interp_delay_ms, dry * 100.0, s.max_correction_m
-        );
-        if std::env::var("BT_KBPS").is_ok() {
-            continue; // Trying other speeds by hand: only the figures.
-        }
-        assert_eq!(*c.phase(), ClientPhase::Racing);
-        assert!((n.snapshot_expected_gap_ms - 200.0 / 3.0).abs() < 0.01);
-        assert!(n.snapshots_missing.percent() < 5.0);
-        assert!(s.interp_delay_ms < 300.0 && dry < 0.05, "{} ms back, dry {dry}", s.interp_delay_ms);
+    let players: Vec<Seen> = all.iter_mut().zip(&before).map(|(c, b)| seen(c, b)).collect();
+    for p in &players {
+        eprintln!("  {}", p.says);
     }
-    assert!(share < 0.05 || std::env::var("BT_KBPS").is_ok(), "starved {share}");
+    // Beside it, what the simulation makes of the same radio.
+    let _ = simulated_race(players.len(), kbps, TrackId::Savanna, 12);
+    assert_eq!(playable(&players, share), Ok(()));
 }

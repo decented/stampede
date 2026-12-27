@@ -493,6 +493,12 @@ impl Router {
                 self.fade = Fade::Idle;
                 Applied::Stay
             }
+            // Leaving a room leaves the room, not the app: an online screen
+            // with nothing under it gives way to Home.
+            Transition::Pop if self.stack.len() <= 1 && self.top().uses_online() => {
+                self.fade = Fade::Out { t: 0.0, then: Transition::Replace(Box::new(home::HomeScreen::new())) };
+                Applied::Stay
+            }
             Transition::Pop if self.stack.len() <= 1 => Applied::Quit,
             Transition::Quit => Applied::Quit,
             other => {
@@ -589,6 +595,31 @@ mod tests {
         settle(&mut r);
         assert_eq!(r.names(), ["a"]);
         assert_eq!(r.apply(Transition::Pop), Applied::Quit, "Back on the first screen leaves the app");
+    }
+
+    #[test]
+    fn leaving_an_online_screen_with_nothing_under_it_lands_on_home() {
+        struct Room;
+        impl Screen for Room {
+            fn name(&self) -> &'static str {
+                "room"
+            }
+            fn uses_online(&self) -> bool {
+                true
+            }
+        }
+        for leave in [Transition::Pop, Transition::PopTo("multiplayer")] {
+            let mut r = Router::new(Box::new(Room));
+            assert_eq!(r.apply(leave), Applied::Stay);
+            settle(&mut r);
+            assert_eq!(r.names(), ["home"]);
+        }
+        let mut r = Router::new(Box::new(Named("a")));
+        r.apply(Transition::Push(Box::new(Room)));
+        settle(&mut r);
+        r.apply(Transition::Pop);
+        settle(&mut r);
+        assert_eq!(r.names(), ["a"], "with a screen under it, Back goes there");
     }
 
     #[test]

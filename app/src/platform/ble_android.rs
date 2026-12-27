@@ -417,7 +417,11 @@ impl Ble for AndroidBle {
         }
         // Location off (Android 10-11) is known at once; the rest arrives later.
         match call_int("scanStatus") {
-            Some(SCAN_LOCATION_OFF) => Err(scan_error_text(SCAN_LOCATION_OFF)),
+            Some(SCAN_LOCATION_OFF) => {
+                // Java has started all the same: a scan we report as failed must not go on.
+                self.stop_scan();
+                Err(scan_error_text(SCAN_LOCATION_OFF))
+            }
             _ => Ok(()),
         }
     }

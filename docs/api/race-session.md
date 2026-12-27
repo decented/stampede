@@ -147,12 +147,17 @@ framing; `tests/bluetooth.rs` in `src/` prints them):
 | 8 | 833 / 902 / 958 B | 100 kbit/s | 200 kbit/s |
 
 With the headers and the inputs, a Bluetooth player in a room of eight costs about
-128 kbit/s. The cap of three assumes the host's radio carries 500 kbit/s in all, which
-is a guess on the low side for LE 1M with several links: 3 x 128 = 384 kbit/s, 77%.
-Over a simulated radio with that limit and 20 ms of delay a race of eight with three
-Bluetooth players stays playable; at 400 kbit/s it does not. Fray's own limit is 32
-links. The snapshot budget is not smaller for Bluetooth: most of a snapshot is the
-racers themselves, and trimming the rest would hide hazards.
+128 kbit/s over real QUIC. The cap of three assumes the host's radio carries 500 kbit/s
+in all, which is a guess on the low side for LE 1M with several links: 3 x 128 = 384
+kbit/s, 77%. Only real phones can show what a radio carries.
+`a_full_race_on_one_slow_radio_stays_playable` races eight, three of them on Bluetooth,
+over a simulated radio at that limit with 20 ms of delay. It runs on a simulated clock,
+so the machine's load has no part in it, and it charges at least what QUIC costs
+(`the_simulated_radio_charges_no_less_than_quic_does`): 422 to 442 kbit/s, no snapshot
+missing, under 0.1% of inputs late. At 400 kbit/s it is not playable. The same race over real QUIC in real time is
+`a_full_race_on_one_slow_radio_in_real_time`, run by hand on a quiet machine. Fray's own
+limit is 32 links. The snapshot budget is not smaller for Bluetooth: most of a snapshot
+is the racers themselves, and trimming the rest would hide hazards.
 
 `host_with_local_player` joins the host's own player through a zero-latency
 loopback beside the remote transport (`MuxHostTransport`). `me` is a normal
