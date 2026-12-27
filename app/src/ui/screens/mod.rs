@@ -599,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_an_online_screen_with_nothing_under_it_lands_on_home() {
+    fn leaving_an_online_screen_with_nothing_under_it_lands_on_a_live_one() {
         struct Room;
         impl Screen for Room {
             fn name(&self) -> &'static str {
@@ -609,11 +609,11 @@ mod tests {
                 true
             }
         }
-        for leave in [Transition::Pop, Transition::PopTo("multiplayer")] {
+        for (leave, to) in [(Transition::Pop, "home"), (Transition::PopTo("multiplayer"), "multiplayer")] {
             let mut r = Router::new(Box::new(Room));
             assert_eq!(r.apply(leave), Applied::Stay);
             settle(&mut r);
-            assert_eq!(r.names(), ["home"]);
+            assert_eq!(r.names(), [to]);
         }
         let mut r = Router::new(Box::new(Named("a")));
         r.apply(Transition::Push(Box::new(Room)));

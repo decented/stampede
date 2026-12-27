@@ -723,9 +723,10 @@ fn a_room_with_a_silent_phone_has_the_same_checkpoint_bytes() {
     }
     let bytes = |h: &HostAuthority| migration::checkpoint(h).unwrap().1;
     assert_eq!(bytes(&host), bytes(&plain));
-    // The size and sum this lobby had before guests existed.
+    // The size this lobby had before guests existed, and its sum but for the
+    // protocol version it carries (0x088f1b902483db92 at 12).
     let sum = bytes(&host).iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ *x as u64).wrapping_mul(0x100000001b3));
-    assert_eq!((bytes(&host).len(), sum), (235, 0x088f1b902483db92));
+    assert_eq!((bytes(&host).len(), sum), (235, 0x94d8f93a3ac9d5c9));
 }
 
 // ─── an approval that ends while the room arms a backup ─────────────────────

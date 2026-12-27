@@ -255,8 +255,11 @@ mod tests {
         assert_eq!(r.pass(0.5), [], "nobody goes in the first moments");
         assert_eq!(r.pass(2.0), [(5, LetGo::PlaceNeeded)], "the oldest, and no more than need be");
         assert!(r.join(7, 7));
-        assert_eq!(r.pass(1.0), [], "a newcomer brings it over the limit, but the rest have time");
-        assert_eq!(r.w.silent().len(), 5);
+        assert_eq!(r.pass(1.0), [(3, LetGo::PlaceNeeded)], "a newcomer brings it over the limit: the oldest again, never the newcomer");
+        assert_eq!(r.pass(1.0), []);
+        let mut left = r.w.silent();
+        left.sort_unstable();
+        assert_eq!(left, [1, 2, 4, 7]);
     }
 
     #[test]
