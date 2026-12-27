@@ -26,6 +26,7 @@ use race_core::playful::RoseSeller;
 use race_core::{custom, BattleState, CustomTrack, Event, Input, Launch, MotionFx, RaceMode, RacePhase, Racer, RacerNet, Track, TrackId, Tunables, Vec3, World};
 
 use crate::clock::ClockSync;
+use crate::host::{HOST_NO_ANSWER, PENDING_MS};
 use crate::proto::{
     self, bit_at, decode, encode, LobbyPhase, LobbyView, LossyToClient, LossyToHost, ResultsView, SeatView, Snapshot,
     KeepPass, ToClient, ToHost, INPUTS_PER_PACKET, PROTO_VERSION,
@@ -41,9 +42,12 @@ use crate::proto::{ToClientMigration, ToHostMigration};
 pub const INTERP_DELAY_MS: f64 = 100.0;
 /// ...and at most this far, however late the snapshots are.
 pub const INTERP_DELAY_MAX_MS: f64 = 350.0;
-/// The time between two snapshots (ms): drawing needs the one after the
-/// drawn time to have arrived.
-const SNAPSHOT_GAP_MS: f64 = proto::SNAPSHOT_EVERY_TICKS as f64 * 1000.0 / TICK_HZ as f64;
+/// The usual time between two snapshots (ms): drawing needs the one after the
+/// drawn time to have arrived. Over Bluetooth they come further apart, see
+/// [`snapshot_gap_ticks`].
+pub const SNAPSHOT_GAP_MS: f64 = proto::SNAPSHOT_EVERY_TICKS as f64 * 1000.0 / TICK_HZ as f64;
+/// Gaps to have seen before the host's pace is read from them.
+const GAPS_TO_JUDGE: usize = 5;
 /// Spare time on top of the snapshots' lateness (ms).
 const INTERP_MARGIN_MS: f64 = 8.0;
 /// Snapshot lateness is judged over this long (local ms).
@@ -92,6 +96,8 @@ const SNAP_BUFFER: usize = 30;
 const EXTRAPOLATE_TICKS: f64 = 6.0;
 /// Longest frame step used for easing (a stalled frame must not jump).
 const MAX_FRAME_S: f32 = 0.1;
+/// A Bluetooth joiner waits this much longer than the host's own limit.
+const HOST_ANSWER_GRACE_MS: u64 = 10_000;
 /// More input ticks than this due at once (a stall): skip ahead instead.
 const MAX_CATCH_UP_TICKS: u32 = 120;
 
@@ -110,6 +116,8 @@ pub enum ClientPhase {
     Closed(String),
     HostLeft,
     Disconnected(String),
+    /// The host has been asked whether to let us in (Bluetooth).
+    Waiting,
 }
 
 impl ClientPhase {
@@ -152,15 +160,32 @@ pub fn correction_ms(metres: f32) -> f32 {
 /// How far in the past to draw the others (host ms), given how late recent
 /// snapshots were (ms each): late enough that the snapshot after the drawn
 /// time has nearly always arrived, at least [`INTERP_DELAY_MS`] and at most
-/// [`INTERP_DELAY_MAX_MS`].
-pub fn interp_target_ms(lateness_ms: &[f64]) -> f64 {
+/// [`INTERP_DELAY_MAX_MS`]. `gap_ms` is the time between two snapshots: when
+/// they come further apart than [`SNAPSHOT_GAP_MS`] the least delay grows by
+/// as much, so there is the same time in hand.
+pub fn interp_target_ms(lateness_ms: &[f64], gap_ms: f64) -> f64 {
+    let least = INTERP_DELAY_MS + (gap_ms - SNAPSHOT_GAP_MS).max(0.0);
     if lateness_ms.is_empty() {
-        return INTERP_DELAY_MS;
+        return least.min(INTERP_DELAY_MAX_MS);
     }
     let mut v = lateness_ms.to_vec();
     v.sort_by(f64::total_cmp);
     let q = v[((v.len() - 1) as f64 * LATENESS_QUANTILE).round() as usize];
-    (q + SNAPSHOT_GAP_MS + INTERP_MARGIN_MS).clamp(INTERP_DELAY_MS, INTERP_DELAY_MAX_MS)
+    (q + gap_ms + INTERP_MARGIN_MS).max(least).min(INTERP_DELAY_MAX_MS)
+}
+
+/// How many ticks apart a host sends its snapshots, going by the ticks of
+/// those that came (`ticks`, rising). The middle gap, so lost and uneven ones
+/// do not count. Until there are enough, or while they come faster than a
+/// Bluetooth host sends them, it is the usual [`proto::SNAPSHOT_EVERY_TICKS`].
+pub fn snapshot_gap_ticks(ticks: impl Iterator<Item = u32>) -> u32 {
+    let ticks: Vec<u32> = ticks.collect();
+    let mut gaps: Vec<u32> = ticks.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
+    gaps.sort_unstable();
+    match gaps.get(gaps.len().saturating_sub(1) / 2) {
+        Some(&gap) if gaps.len() >= GAPS_TO_JUDGE && gap >= proto::BLUETOOTH_SNAPSHOT_EVERY_TICKS as u32 => gap,
+        _ => proto::SNAPSHOT_EVERY_TICKS as u32,
+    }
 }
 
 /// The share of a correction still shown `age_ms` into an ease of
@@ -232,6 +257,11 @@ pub struct ClientSession {
     character: u8,
     attire: [u8; 3],
     phase: ClientPhase,
+    /// When the host was asked about us (local ms), while it has not answered.
+    waiting_since: Option<u64>,
+    /// The host asked us to wait, as only a Bluetooth door does: inputs go two
+    /// at a time, as small packets cost a radio nearly as much as big ones.
+    slow_link: bool,
     host: Option<HostIdentity>,
     my_seat: Option<u8>,
     lobby: Option<LobbyView>,
@@ -283,7 +313,7 @@ fn input_tick_ms(t: i64) -> i64 {
 impl ClientSession {
     fn migration_clone(&self,transport:Box<dyn ClientTransport>)->Self {
         Self {
-            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,phase:self.phase.clone(),host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),not_signed_in:self.not_signed_in.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
+            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,phase:self.phase.clone(),waiting_since:self.waiting_since,slow_link:self.slow_link,host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),not_signed_in:self.not_signed_in.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
             view:self.view.as_ref().map(|v|RaceView{world:v.world.clone(),you:v.you,hud:v.hud.clone(),standings:v.standings.clone(),events:v.events.clone(),correction:v.correction,over:v.over}),
         }
     }
@@ -347,6 +377,8 @@ impl ClientSession {
             character,
             attire: [0; 3],
             phase: ClientPhase::Connecting("Connecting".into()),
+            waiting_since: None,
+            slow_link: false,
             host: None,
             my_seat: None,
             lobby: None,
@@ -685,6 +717,13 @@ impl ClientSession {
         while let Some(ev) = self.transport.poll() {
             self.on_net(ev, now_ms, None);
         }
+        if matches!(self.phase, ClientPhase::Waiting)
+            && self.waiting_since.is_some_and(|t| now_ms.saturating_sub(t) > PENDING_MS + HOST_ANSWER_GRACE_MS)
+        {
+            // The host says so itself in time; this is for one that has gone quiet.
+            self.transport.close();
+            self.phase = ClientPhase::Closed(HOST_NO_ANSWER.into());
+        }
         if matches!(self.phase, ClientPhase::Lobby | ClientPhase::Racing | ClientPhase::Results) {
             for p in self.clock.tick(now_ms) {
                 self.send(&p);
@@ -719,6 +758,7 @@ impl ClientSession {
                 let hello = ToHost::Hello { proto: PROTO_VERSION, name: self.name.clone(), character: self.character };
                 self.send(&hello);
             }
+            ClientNetEvent::HostProven { host } => self.host = Some(host),
             ClientNetEvent::Failed(s) => self.phase = ClientPhase::Failed(s),
             ClientNetEvent::Reliable(b) => {
                 if b.len() > proto::MAX_RELIABLE_LEN { return; }
@@ -759,7 +799,8 @@ impl ClientSession {
                     return;
                 }
                 self.my_seat = Some(seat);
-                if matches!(self.phase, ClientPhase::Connecting(_)) {
+                self.waiting_since = None;
+                if matches!(self.phase, ClientPhase::Connecting(_) | ClientPhase::Waiting) {
                     self.phase = ClientPhase::Lobby;
                 }
             }
@@ -831,6 +872,16 @@ impl ClientSession {
                 }
             }
             ToClient::NotSignedIn { seats } => self.not_signed_in = seats,
+            ToClient::Waiting => {
+                if matches!(self.phase, ClientPhase::Connecting(_)) {
+                    self.phase = ClientPhase::Waiting;
+                    self.waiting_since = Some(now);
+                    self.slow_link = true;
+                }
+            }
+            // The link itself reads these, and only over Bluetooth. From any
+            // other host they say nothing.
+            ToClient::HostAttestation(_) | ToClient::HostKey { .. } => {}
             ToClient::Closed(why) => {
                 self.phase = if why == "host left" { ClientPhase::HostLeft } else { ClientPhase::Closed(why) };
             }
@@ -993,7 +1044,7 @@ impl ClientSession {
 
     fn lead_ms(&self) -> i64 {
         let one_way = self.clock.rtt_ms().unwrap_or(0).div_ceil(2) as i64;
-        one_way + input_tick_ms(JITTER_TICKS as i64) + 1
+        one_way + input_tick_ms(JITTER_TICKS as i64 + i64::from(self.slow_link)) + 1
     }
 
     /// Race frame: input production and prediction, then the view.
@@ -1016,12 +1067,15 @@ impl ClientSession {
             if due.saturating_sub(race.next_seq) > MAX_CATCH_UP_TICKS {
                 race.next_seq = due - 2;
             }
-            let mut sent_any = false;
+            let mut made = 0;
             while race.next_seq <= due {
                 race.produce(input);
-                sent_any = true;
+                made += 1;
             }
-            if sent_any {
+            // On a slow link an odd one waits a tick for the next (the lead
+            // covers it): each packet carries the last few anyway.
+            let hold = self.slow_link && made == 1 && race.next_seq % 2 == 0;
+            if made > 0 && !hold {
                 // The newest inputs with consecutive numbers (a skip-ahead leaves a gap).
                 let seq = race.next_seq - 1;
                 let n = race
@@ -1700,7 +1754,8 @@ impl Race {
     fn advance_render(&mut self, host_now: u64, frame_ms: f64) {
         let dt_ms = frame_ms.clamp(0.0, RENDER_MAX_FRAME_MS);
         let late: Vec<f64> = self.lateness.iter().map(|(_, l)| *l).collect();
-        let target = interp_target_ms(&late);
+        let gap_ms = snapshot_gap_ticks(self.snaps.iter().map(|s| s.tick)) as f64 * 1000.0 / TICK_HZ as f64;
+        let target = interp_target_ms(&late, gap_ms);
         // Grow at once (the clock slows to it); shrink slowly.
         self.delay_ms = target.max(self.delay_ms - DELAY_FALL_PER_S * dt_ms / 1000.0);
         let goal = host_now as f64 - self.delay_ms;

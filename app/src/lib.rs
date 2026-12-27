@@ -56,6 +56,8 @@ fn build_engine(opts: Options, data_dir: PathBuf) -> Engine {
     let profile = Profile::load(&data_dir);
     let haptics = haptics::platform(profile.haptics);
     let platform = platform::os::platform(opts.join.as_deref().map(|c| format!("stampede://join#{c}")));
+    // The process's one Bluetooth radio. Nothing is asked of it until the player does.
+    platform::ble::init(opts.fake_ble);
     game::stage::diag_init(&data_dir);
     let mut opts = opts;
     if opts.screen.is_none() {

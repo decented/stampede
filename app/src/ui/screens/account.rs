@@ -72,7 +72,7 @@ impl Screen for AccountScreen {
             let p = ui.painter().clone();
             let persona;
             let copy = if !signed_in {
-                "Online play needs a My Signet login. Choose your persona in My Signet, approve the sign-in and come back here. Your secret key stays in My Signet. Racing solo and with friends on the same Wi-Fi needs no login."
+                "Online play needs a My Signet login. Choose your persona in My Signet, approve the sign-in and come back here. Your secret key stays in My Signet. Racing solo and with friends nearby needs no login."
             } else if self.online {
                 "Other racers will know your My Signet persona plays Stampede. My Signet approves online play; a dependant's guardian answers on their own phone. Racing solo or nearby needs none of this."
             } else {

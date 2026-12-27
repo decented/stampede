@@ -545,7 +545,7 @@ pub(crate) fn compare_race(harness: &Harness) -> serde_json::Value {
     assert_eq!(final_tick, 1904);
     assert_eq!(
         root.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "d3be4cb48203b16d436cfb460f3acdb16cdb3f4c9430cae356e649848c3c0b6a"
+        "8b02a9f0881c7ed68d27bc195b235d984e716fdb4a985329ccef32b8d397bef0"
     );
     assert_eq!(restored.len(), 7);
     for copy in restored {

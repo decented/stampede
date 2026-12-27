@@ -22,6 +22,8 @@
 //! the active client through [`OnlineSession::me`] only.
 
 mod armed;
+mod bluetooth;
+pub use bluetooth::bluetooth_room_name;
 pub use armed::{
     arming_state, ended_reason, paused_reason, MigrationState, BACKUP_LOST, BEHIND,
     RESUMED_NOTICE_MS, SECOND_FAILURE,
@@ -30,9 +32,10 @@ use armed::{HostOp, MigrationNet, Role};
 
 use decented_net::LanRoom;
 use race_core::{bot_input, BotLevel, CustomTrack, Input, RacePhase, TrackId};
+use race_session::host::{BLUETOOTH_FULL, HOST_NO_ANSWER, HOST_SAID_NO, TOO_MANY_WAITING};
 use race_session::migration::{ClientArming, RunnerClock};
 use race_session::{
-    host_with_local_player, ClientNetEvent, ClientPhase, ClientSession, ClientTransport, HostAuthority, HostConfig, HostNetEvent, HostTransport, LoopClock,
+    host_with_local_player, ClientNetEvent, ClientPhase, ClientSession, ClientTransport, HostAuthority, HostConfig, HostLink, HostNetEvent, HostProof, HostTransport, LoopClock,
     LoopbackConfig, LoopbackHub, PeerKey, QuicClient, QuicHost,
 };
 use std::cell::RefCell;
@@ -58,57 +61,62 @@ pub fn spaced_code(code: &str) -> String {
     out
 }
 
-/// A hosted room's QUIC transport, shared so the app can still read the code
-/// and the reachability after the host authority took the transport.
+/// A hosted room's transport: its network door and, when the host opens it, its
+/// Bluetooth one. Shared so the app can still read the code and the
+/// reachability after the host authority took the transport.
 #[derive(Clone)]
-pub struct SharedHost(pub Arc<Mutex<QuicHost>>);
+pub struct SharedHost(pub HostLink);
 
 impl SharedHost {
+    /// The network door.
     fn with<R>(&self, f: impl FnOnce(&mut QuicHost) -> R) -> Option<R> {
-        self.0.lock().ok().map(|mut g| f(&mut g))
+        Some(self.0.with_lan(f))
     }
 }
 
 impl HostTransport for SharedHost {
     fn poll(&mut self) -> Option<HostNetEvent> {
-        self.with(|h| h.poll()).flatten()
+        self.0.poll()
     }
     fn send_reliable(&mut self, peer: PeerKey, bytes: Vec<u8>) {
-        self.with(|h| h.send_reliable(peer, bytes));
+        self.0.send_reliable(peer, bytes);
     }
     fn send_lossy(&mut self, peer: PeerKey, bytes: Vec<u8>) {
-        self.with(|h| h.send_lossy(peer, bytes));
+        self.0.send_lossy(peer, bytes);
     }
     fn kick(&mut self, peer: PeerKey) {
-        self.with(|h| h.kick(peer));
+        self.0.kick(peer);
     }
     fn disconnect(&mut self, peer: PeerKey) {
-        self.with(|h| h.disconnect(peer));
+        self.0.disconnect(peer);
     }
     fn confirm_timeout(&mut self, peer: PeerKey) {
-        self.with(|h| h.confirm_timeout(peer));
+        self.0.confirm_timeout(peer);
     }
     fn set_open(&mut self, open: bool) {
-        self.with(|h| h.set_open(open));
+        self.0.set_open(open);
     }
     fn set_open_keeping_token(&mut self, open: bool) {
-        self.with(|h| h.set_open_keeping_token(open));
+        self.0.set_open_keeping_token(open);
     }
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
-        self.with(|h| h.rtt_ms(peer)).flatten()
+        self.0.rtt_ms(peer)
     }
     fn guest(&self, peer: PeerKey) -> bool {
-        self.with(|h| h.is_guest(peer)).unwrap_or(false)
+        self.0.guest(peer)
+    }
+    fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {
+        self.0.host_proof(peer)
     }
     fn shutdown(&mut self) {
+        // The radio goes quiet at once and for good: nobody finds a room that has gone.
+        self.0.lock_bluetooth(true);
         // The QUIC host blocks up to a second flushing its close to the peers:
         // never on the UI thread.
-        let link = self.clone();
-        let spawned = std::thread::Builder::new().name("stampede-host-shutdown".into()).spawn(move || {
-            link.with(|h| h.shutdown());
-        });
+        let mut link = self.0.clone();
+        let spawned = std::thread::Builder::new().name("stampede-host-shutdown".into()).spawn(move || link.shutdown());
         if spawned.is_err() {
-            self.with(|h| h.shutdown());
+            self.0.shutdown();
         }
     }
 }
@@ -343,7 +351,7 @@ impl OnlineSession {
         cfg: HostConfig,
     ) -> OnlineSession {
         let code = quic.code().map(str::to_string);
-        let link = SharedHost(Arc::new(Mutex::new(quic)));
+        let link = SharedHost(HostLink::new(quic));
         let (mut host, me) =
             host_with_local_player(Some(Box::new(link.clone())), cfg, name, character);
         host.set_le_mans_start(true);
@@ -542,6 +550,7 @@ impl OnlineSession {
         let now = self.session_now();
         // The role first: plain play, or every armed object in its order.
         self.drive(input, now);
+        self.lock_bluetooth_while_armed();
         let active = self.active_custom;
         let activated = self
             .me()
@@ -808,6 +817,9 @@ impl OnlineSession {
         };
         let lobby = self.me.lobby().ok_or("The room isn't open yet.")?;
         let me = lobby.seats.iter().find(|s| s.host).ok_or("The room isn't open yet.")?;
+        if let Some(why) = self.bluetooth_blocks_backup() {
+            return Err(why);
+        }
         if let Some(guest) = lobby.seats.iter().find(|s| self.not_signed_in(s)) {
             return Err(needs_sign_in(&guest.name));
         }
@@ -1034,6 +1046,10 @@ pub fn closed_text(why: &str) -> String {
         "lobby full" => "Room full. Ask the host to make space, or start your own game.".into(),
         "kicked" => "The host removed you from the game.".into(),
         w if w.starts_with("version mismatch") => "The host is running a different version of the game. Both of you need the latest version.".into(),
+        HOST_SAID_NO => "The host said no this time. You can ask again.".into(),
+        HOST_NO_ANSWER => "The host didn't answer. Ask them to look at their lobby, then try again.".into(),
+        TOO_MANY_WAITING => "Too many people are asking to join. Try again in a minute.".into(),
+        BLUETOOTH_FULL => "That game has all the Bluetooth players it can take. If you share a Wi-Fi, join on that instead.".into(),
         "race in progress" => "That game has already started. Wait for the next round.".into(),
         // The host chose these words (a Keep may be a stranger's): plain text, short.
         w => {

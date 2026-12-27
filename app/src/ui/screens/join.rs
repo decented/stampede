@@ -42,6 +42,9 @@ pub fn is_transient(why: &str) -> bool {
 /// What Paste says when the clipboard holds no room code.
 pub const NO_CODE_ON_CLIPBOARD: &str = "No room code on the clipboard.";
 
+/// On the page while a Bluetooth game's host decides.
+pub const ASKED_HOST: &str = "Asked the host";
+
 enum Stage {
     Entry,
     /// The session being joined is in the app's online slot.
@@ -91,6 +94,10 @@ pub struct JoinScreen {
     total: f32,
     /// Retry transient failures (joins by code; not a Nearby room).
     retry: bool,
+    /// Asking a Bluetooth game's host to let us in.
+    bluetooth: bool,
+    /// Screenshots: nothing is dialled.
+    sample: bool,
     connector: Option<Connector>,
     invite_connector: Option<InviteConnector>,
 }
@@ -117,7 +124,7 @@ pub fn code_in(text: &str) -> Option<String> {
 
 impl JoinScreen {
     pub fn new() -> JoinScreen {
-        JoinScreen { code: String::new(), stage: Stage::Entry, label: String::new(), t: 0.0, shake: 0.0, hint: None, auto: None, invite: None, saved: false, recorded: false, confirm_age: 0.0, can_forget: false, pending: None, attempt: 0, total: 0.0, retry: true, connector: None, invite_connector: None }
+        JoinScreen { code: String::new(), stage: Stage::Entry, label: String::new(), t: 0.0, shake: 0.0, hint: None, auto: None, invite: None, saved: false, recorded: false, confirm_age: 0.0, can_forget: false, pending: None, attempt: 0, total: 0.0, retry: true, bluetooth: false, sample: false, connector: None, invite_connector: None }
     }
 
     /// Straight into joining (a `stampede://join#CODE` link).
@@ -141,6 +148,16 @@ impl JoinScreen {
     /// The connecting page for a session already dialling (Nearby).
     pub fn connecting(s: OnlineSession, label: &str) -> JoinScreen {
         JoinScreen { label: label.to_string(), pending: Some(Box::new(s)), retry: false, ..JoinScreen::new() }
+    }
+
+    /// As [`Self::connecting`], for a Bluetooth game: its host has to say yes.
+    pub fn asking(s: OnlineSession, label: &str) -> JoinScreen {
+        JoinScreen { bluetooth: true, ..JoinScreen::connecting(s, label) }
+    }
+
+    /// Waiting for a Bluetooth game's host (screenshots).
+    pub fn asking_sample() -> JoinScreen {
+        JoinScreen { bluetooth: true, label: "Bluetooth game 1A2B".into(), stage: Stage::Connecting { age: 0.0 }, sample: true, ..JoinScreen::new() }
     }
 
     /// A failed attempt at a Keep (screenshots).
@@ -317,6 +334,8 @@ enum Step {
     Seated(Option<String>),
     Dead(String),
     Waiting,
+    /// The host has been asked and has not answered yet. The session has its own time limit.
+    Asked,
     Gone,
 }
 
@@ -425,6 +444,7 @@ impl Screen for JoinScreen {
                     self.begin(ctx, &c);
                 }
             }
+            Stage::Connecting { .. } if self.sample => {}
             Stage::Connecting { age } => {
                 *age += ctx.dt;
                 let age = *age;
@@ -447,6 +467,8 @@ impl Screen for JoinScreen {
                         };
                         if seated {
                             Step::Seated(s.me().host_identity().map(|h| h.name.clone()))
+                        } else if matches!(s.me().phase(), ClientPhase::Waiting) {
+                            Step::Asked
                         } else {
                             Step::Waiting
                         }
@@ -486,10 +508,17 @@ impl Screen for JoinScreen {
                     Step::Gone => self.stage = Stage::Failed("The connection was cancelled.".into()),
                     Step::Waiting if age > GIVE_UP_SECS => {
                         log::info!("join: gave up after {age:.0}s");
-                        let check = if self.retry { "you are online" } else { "you are both on the same Wi-Fi" };
+                        let check = if self.bluetooth {
+                            "you are close to them"
+                        } else if self.retry {
+                            "you are online"
+                        } else {
+                            "you are both on the same Wi-Fi"
+                        };
                         self.fail(ctx, format!("That's taking too long. Check {check} and the host is still waiting, then try again."));
                     }
                     Step::Waiting => {}
+                    Step::Asked => self.stage = Stage::Connecting { age: 0.0 },
                 }
             }
             Stage::Confirm(_) => self.confirm_age += ctx.dt,
@@ -529,12 +558,15 @@ impl Screen for JoinScreen {
                 .online
                 .with(|s| match s.me().phase() {
                     ClientPhase::Connecting(text) => text.clone(),
+                    ClientPhase::Waiting => ASKED_HOST.into(),
                     _ => "Joining...".into(),
                 })
-                .unwrap_or_else(|| "Joining...".into()),
+                .unwrap_or_else(|| if self.sample { ASKED_HOST } else { "Joining..." }.into()),
             _ => String::new(),
         };
-        let progress = if self.attempt > 1 && invite {
+        let progress = if stage_text == ASKED_HOST {
+            "They have a minute to answer. Stay close to them.".to_string()
+        } else if self.attempt > 1 && invite {
             format!("Still looking for the Keep... (try {})", self.attempt)
         } else if self.attempt > 1 {
             format!("Still looking... the host may still be getting ready (try {})", self.attempt)
@@ -669,7 +701,8 @@ impl Screen for JoinScreen {
                 let tx = card.left() + 140.0;
                 p.text(pos2(tx, card.top() + 54.0), Align2::LEFT_CENTER, &stage_text, theme::title(26.0), theme::TEXT);
                 p.text(pos2(tx, card.top() + 86.0), Align2::LEFT_CENTER, &label, theme::ui_bold(14.0), theme::SAND);
-                p.text(pos2(tx, card.top() + 110.0), Align2::LEFT_CENTER, &progress, theme::ui_medium(12.0), theme::TEXT_DIM);
+                let g = p.layout(progress.clone(), theme::ui_medium(12.0), theme::TEXT_DIM, card.right() - tx - 14.0);
+                p.galley(pos2(tx, card.top() + 102.0), g, theme::TEXT_DIM);
                 if widgets::button(ui, Rect::from_min_size(pos2(tx, card.bottom() - 22.0 - 42.0), vec2(card.right() - 28.0 - tx, 42.0)), "join-cancel", &Btn::new("Cancel")).clicked() {
                     leave = true;
                 }

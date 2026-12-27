@@ -34,6 +34,7 @@ pub enum Icon {
     Host,
     Join,
     Nearby,
+    Bluetooth,
     Egg,
     Medal,
 }
@@ -254,6 +255,10 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, s: f32, col: Color32) {
             for r in [0.20, 0.36, 0.52] {
                 thick(p, arc(u(0.0, 0.26), r * s, -PI * 0.78, -PI * 0.22, 10), w * 0.95, col);
             }
+        }
+        Icon::Bluetooth => {
+            let rune = vec![u(-0.27, -0.2), u(0.27, 0.24), u(0.0, 0.48), u(0.0, -0.48), u(0.27, -0.24), u(-0.27, 0.2)];
+            p.add(Shape::line(rune, Stroke::new((s * 0.11).max(1.6), col)));
         }
         Icon::Medal => {
             // two ribbon tails, a disc and a star

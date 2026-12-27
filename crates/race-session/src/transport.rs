@@ -6,8 +6,20 @@
 //! Copied from Twang Thang's `twang-session` (presence proofs, personas and the
 //! bot link path dropped: Stampede's bots live inside the host's `World`).
 
-/// A peer as numbered by a host transport.
+/// A peer as numbered by a host transport. The number says which door the peer
+/// came through: below [`BLUETOOTH_PEER_BASE`] the room's UDP listener, from
+/// there to [`LOCAL_PEER_BASE`] a Bluetooth door, above that this device.
 pub type PeerKey = u32;
+
+/// Peer keys from here up to [`LOCAL_PEER_BASE`] came through a Bluetooth door
+/// (see [`crate::door::HostLink`]).
+pub const BLUETOOTH_PEER_BASE: PeerKey = 1 << 30;
+
+/// Whether this peer came through a Bluetooth door. It is read from the number
+/// the door gave it, so nothing the peer says about its own path counts.
+pub fn is_bluetooth_peer(peer: PeerKey) -> bool {
+    (BLUETOOTH_PEER_BASE..LOCAL_PEER_BASE).contains(&peer)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkPath {
@@ -57,6 +69,9 @@ pub enum ClientNetEvent {
     /// host is (QUIC): the session then asks the player to confirm before
     /// entering the lobby. In-process transports pass `None`.
     Connected { host: Option<HostIdentity> },
+    /// A Bluetooth host let us in and proved who it is. Until then the link
+    /// has proved only a one-time door key, and `Connected` carried no host.
+    HostProven { host: HostIdentity },
     /// The join failed before connecting (friendly text).
     Failed(String),
     Reliable(Vec<u8>),
@@ -89,6 +104,16 @@ pub struct LinkStats {
     pub lossy_inbound_dropped: u64,
 }
 
+/// What a host shows a Bluetooth joiner once it has let them in: its lasting
+/// key, bound by its own signature to the one-time key that signed this link's
+/// welcome, and its My Signet approval if it has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProof {
+    pub key: [u8; 32],
+    pub sig: [u8; 64],
+    pub attestation: Option<String>,
+}
+
 /// The host side of a match's links. Non-blocking.
 pub trait HostTransport: Send {
     fn poll(&mut self) -> Option<HostNetEvent>;
@@ -117,6 +142,12 @@ pub trait HostTransport: Send {
     /// nearby). Required, so a wrapper cannot hide one: guests are shown as
     /// such and keep a room from being armed.
     fn guest(&self, peer: PeerKey) -> bool;
+    /// What to show this peer when it is let in, if its welcome was signed by
+    /// a door key rather than the host's own. `None` for every other peer.
+    fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {
+        let _ = peer;
+        None
+    }
     /// Tell every peer the host is leaving.
     fn shutdown(&mut self);
 }

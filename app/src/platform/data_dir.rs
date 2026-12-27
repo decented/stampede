@@ -293,6 +293,10 @@ pub struct Profile {
     pub relays: Vec<String>,
     /// What the player's Nostrich wears: one kit for every character, free to change.
     pub kit: KitChoice,
+    /// This phone's hosted rooms open with Bluetooth on. Off until the player turns it on in a lobby.
+    pub bluetooth_host: bool,
+    /// Nearby looks for Bluetooth games too. Off until the player asks for it there.
+    pub bluetooth_look: bool,
 }
 
 impl Default for Profile {
@@ -327,6 +331,8 @@ impl Default for Profile {
             progress: Progress::default(),
             relays: default_relays(),
             kit: KitChoice::default(),
+            bluetooth_host: false,
+            bluetooth_look: false,
         }
     }
 }

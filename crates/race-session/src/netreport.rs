@@ -27,11 +27,23 @@ use std::collections::{BTreeSet, VecDeque};
 use crate::proto::SNAPSHOT_EVERY_TICKS;
 use crate::transport::LinkStats;
 
-/// The gap between snapshots the host aims for, in milliseconds: one every
-/// [`SNAPSHOT_EVERY_TICKS`] ticks of a 60 Hz simulation.
+/// The usual gap between snapshots, in milliseconds: one every
+/// [`SNAPSHOT_EVERY_TICKS`] ticks of a 60 Hz simulation. A Bluetooth host
+/// sends fewer; the report works from the pace it finds in the ticks
+/// ([`NetSummary::snapshot_expected_gap_ms`]).
 pub const EXPECTED_GAP_MS: f64 = 1000.0 * SNAPSHOT_EVERY_TICKS as f64 / 60.0;
 
 const EVERY: u32 = SNAPSHOT_EVERY_TICKS as u32;
+/// Gaps between snapshots a race must have before its pace is read from them.
+const GAPS_TO_JUDGE: usize = 8;
+
+/// How many [`EVERY`]-tick steps lie between two of the host's snapshots, from
+/// the steps that arrived: the middle gap, so losses do not count.
+fn pace(steps: &BTreeSet<u32>) -> u32 {
+    let mut gaps: Vec<u32> = steps.iter().zip(steps.iter().skip(1)).map(|(a, b)| b - a).collect();
+    gaps.sort_unstable();
+    if gaps.len() < GAPS_TO_JUDGE { 1 } else { gaps[(gaps.len() - 1) / 2] }
+}
 
 /// Samples kept per series. A run past this keeps what it has (a 3,600 s run at
 /// 60 inputs a second is 216,000).
@@ -82,7 +94,9 @@ pub struct NetSummary {
     pub link: Option<LinkStats>,
     /// Arrival gap between consecutive snapshots of a race.
     pub snapshot_gap_ms: Option<Spread>,
-    /// How far each gap was from [`EXPECTED_GAP_MS`], either way.
+    /// The gap the host aimed for in the latest race.
+    pub snapshot_expected_gap_ms: f64,
+    /// How far each gap was from the one the host aimed for, either way.
     pub snapshot_jitter_ms: Option<Spread>,
     pub snapshots: u64,
     /// Snapshots that arrived behind a newer one.
@@ -111,7 +125,9 @@ pub struct NetCollector {
     /// `tick / EVERY` of each snapshot of this race.
     buckets: BTreeSet<u32>,
     gaps: Vec<f64>,
+    /// One per gap of the races that are over: the pace is known by then.
     jitter: Vec<f64>,
+    expected_gap_ms: Option<f64>,
     snapshots: u64,
     reordered: u64,
     missing: Missing,
@@ -145,7 +161,6 @@ impl NetCollector {
             let gap = now_ms.saturating_sub(last) as f64;
             if self.gaps.len() < MAX_SAMPLES {
                 self.gaps.push(gap);
-                self.jitter.push((gap - EXPECTED_GAP_MS).abs());
             }
         }
         self.last_arrival = Some(now_ms);
@@ -203,6 +218,7 @@ impl NetCollector {
             rtt_ms: spread(&open.rtt),
             link: open.link,
             snapshot_gap_ms: spread(&open.gaps),
+            snapshot_expected_gap_ms: open.expected_gap_ms.unwrap_or(EXPECTED_GAP_MS),
             snapshot_jitter_ms: spread(&open.jitter),
             snapshots: open.snapshots,
             snapshots_reordered: open.reordered,
@@ -217,13 +233,19 @@ impl NetCollector {
     /// Count the race's missing snapshots, then forget its running state: the
     /// next race's gaps and ticks are not continuous with it.
     fn close_race(&mut self) {
-        if let (Some(&low), Some(&high)) = (self.buckets.first(), self.buckets.last()) {
+        let pace = pace(&self.buckets);
+        let buckets: BTreeSet<u32> = self.buckets.iter().map(|b| b / pace).collect();
+        if let (Some(&low), Some(&high)) = (buckets.first(), buckets.last()) {
+            let expected = pace as f64 * EXPECTED_GAP_MS;
+            self.expected_gap_ms = Some(expected);
+            let done = self.jitter.len();
+            self.jitter.extend(self.gaps[done..].iter().map(|gap| (gap - expected).abs()));
             self.missing.expected += (high - low) as u64 + 1;
             for bucket in low..=high {
-                if !self.buckets.contains(&bucket) {
+                if !buckets.contains(&bucket) {
                     self.missing.count += 1;
                     if self.missing.ticks.len() < MAX_LISTED_MISSING {
-                        self.missing.ticks.push(bucket * EVERY);
+                        self.missing.ticks.push(bucket * pace * EVERY);
                     }
                 }
             }
@@ -311,7 +333,7 @@ impl NetSummary {
             "snapshots": self.snapshots,
             "snapshots_reordered": self.snapshots_reordered,
             "snapshot_gap_ms": spread(&self.snapshot_gap_ms, true),
-            "snapshot_expected_gap_ms": round(EXPECTED_GAP_MS),
+            "snapshot_expected_gap_ms": round(self.snapshot_expected_gap_ms),
             "snapshot_jitter_ms": match &self.snapshot_jitter_ms {
                 None => Value::Null,
                 Some(s) => json!({"p95": round(s.p95), "p99": round(s.p99)}),
@@ -372,6 +394,29 @@ mod tests {
         let jitter = s.snapshot_jitter_ms.unwrap();
         assert!((jitter.p95 - (66.0 - EXPECTED_GAP_MS)).abs() < 1e-9);
         assert!((jitter.p99 - (83.0 - EXPECTED_GAP_MS)).abs() < 1e-9);
+    }
+
+    /// A Bluetooth host sends every fourth tick: that is its pace, not a link
+    /// that loses every other snapshot.
+    #[test]
+    fn a_slower_host_is_judged_by_its_own_pace() {
+        let mut c = NetCollector::new();
+        for (i, tick) in (4..400u32).step_by(4).enumerate() {
+            if tick != 80 {
+                c.on_snapshot(1, tick, 0, (i as f64 * 200.0 / 3.0) as u64);
+            }
+        }
+        let s = c.summary();
+        assert!((s.snapshot_expected_gap_ms - 200.0 / 3.0).abs() < 1e-9);
+        assert_eq!((s.snapshots_missing.expected, s.snapshots_missing.ticks.as_slice()), (99, &[80][..]));
+        assert!(s.snapshot_jitter_ms.unwrap().p95 < 1.0);
+        // The next race is on Wi-Fi: each race is judged by its own pace.
+        for tick in (2..100u32).step_by(2) {
+            c.on_snapshot(2, tick, 0, 20_000 + tick as u64 * 1000 / 60);
+        }
+        let s = c.summary();
+        assert_eq!((s.snapshot_expected_gap_ms, s.snapshots_missing.count), (EXPECTED_GAP_MS, 1));
+        assert!(s.snapshot_jitter_ms.unwrap().p95 < 1.0);
     }
 
     #[test]

@@ -1510,6 +1510,7 @@ impl RemotePlayer {
                 }
                 Some(ClientNetEvent::Lossy(_))
                 | Some(ClientNetEvent::Progress(_))
+                | Some(ClientNetEvent::HostProven { .. })
                 | Some(ClientNetEvent::Connected { .. }) => {}
                 Some(ClientNetEvent::Failed(_)) | Some(ClientNetEvent::Disconnected { .. }) => {
                     return Err(Error::Closed)

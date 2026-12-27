@@ -448,13 +448,13 @@ fn on_a_lan_and_home_wifi_the_delay_stays_100ms() {
 
 #[test]
 fn the_delay_waits_for_nearly_every_recent_snapshot_within_bounds() {
-    use crate::client::{interp_target_ms, INTERP_DELAY_MAX_MS, INTERP_DELAY_MS};
-    assert_eq!(interp_target_ms(&[]), INTERP_DELAY_MS);
-    assert_eq!(interp_target_ms(&[5.0; 90]), INTERP_DELAY_MS, "a LAN keeps 100 ms");
+    use crate::client::{interp_target_ms, INTERP_DELAY_MAX_MS, INTERP_DELAY_MS, SNAPSHOT_GAP_MS};
+    assert_eq!(interp_target_ms(&[], SNAPSHOT_GAP_MS), INTERP_DELAY_MS);
+    assert_eq!(interp_target_ms(&[5.0; 90], SNAPSHOT_GAP_MS), INTERP_DELAY_MS, "a LAN keeps 100 ms");
     // 97% of the snapshots within 200 ms: wait for them, plus a snapshot gap.
     let mut late = vec![200.0; 97];
     late.extend([900.0; 3]);
-    let d = interp_target_ms(&late);
+    let d = interp_target_ms(&late, SNAPSHOT_GAP_MS);
     assert!((230.0..=250.0).contains(&d), "{d}");
-    assert_eq!(interp_target_ms(&[2000.0; 30]), INTERP_DELAY_MAX_MS);
+    assert_eq!(interp_target_ms(&[2000.0; 30], SNAPSHOT_GAP_MS), INTERP_DELAY_MAX_MS);
 }

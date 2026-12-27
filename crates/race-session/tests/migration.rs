@@ -200,7 +200,7 @@ impl<const N: usize> Lobby<N> {
             decented_net::host(&cfg, &original, room)
         };
         let network = HostLink(
-            Arc::new(Mutex::new(QuicHost::new(handle))),
+            Arc::new(Mutex::new(if bluetooth { QuicHost::over_radio(handle) } else { QuicHost::new(handle) })),
             Arc::new(Mutex::new(BTreeSet::new())),
         );
         let started = Instant::now();
@@ -8625,7 +8625,7 @@ fn hostile_and_unadmitted_player_peers_never_reach_the_queue_or_pause_the_room()
     assert!(room.players.peer(hostile_player).is_some());
 }
 
-/// Clients on every older game protocol (5 to 11, including the earlier
+/// Clients on every older game protocol (5 to 12, including the earlier
 /// migration number 6) are refused with the existing version-mismatch error,
 /// and a plain (non-migration) match still runs end to end over real QUIC at
 /// the new version.
@@ -8633,8 +8633,8 @@ fn hostile_and_unadmitted_player_peers_never_reach_the_queue_or_pause_the_room()
 fn old_version_client_is_refused_and_a_plain_match_runs_at_the_new_version() {
     use race_session::proto::{decode, encode, ToClient, ToHost};
     use race_session::PROTO_VERSION;
-    assert_eq!(PROTO_VERSION, 12);
-    const REFUSED: [u32; 7] = [11, 10, 9, 8, 7, 6, 5];
+    assert_eq!(PROTO_VERSION, 13);
+    const REFUSED: [u32; 8] = [12, 11, 10, 9, 8, 7, 6, 5];
     let mut lobby = Lobby::<1>::with_humans();
     let (addr, token) = {
         let net = lobby.network.0.lock().unwrap();
@@ -8678,7 +8678,7 @@ fn old_version_client_is_refused_and_a_plain_match_runs_at_the_new_version() {
         let refusal = refusal.unwrap();
         assert_eq!(
             refusal,
-            format!("version mismatch (host 12, you {old_proto})")
+            format!("version mismatch (host 13, you {old_proto})")
         );
         assert_eq!(lobby.host.human_count(), 1, "the old client took a seat");
         refusals.push(old_proto);

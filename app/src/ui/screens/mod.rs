@@ -5,6 +5,7 @@
 pub mod account;
 pub mod after_race;
 pub mod battle;
+pub mod bluetooth;
 pub mod challenges;
 pub mod common;
 #[cfg(test)]
@@ -68,6 +69,8 @@ pub struct Ctx<'a> {
     pub haptics: &'a mut dyn Haptics,
     /// Clipboard, launch links, wake lock, multicast lock.
     pub platform: &'a mut dyn Platform,
+    /// The Bluetooth radio (`platform::ble`): ask nothing of it until the player does.
+    pub radio: &'a std::sync::Arc<dyn crate::platform::ble::Ble>,
     pub tilt: &'a mut crate::platform::tilt::Steering,
     /// The player's name and settings. Changes are saved on exit and when the app is backgrounded.
     pub profile: &'a mut Profile,
@@ -295,6 +298,11 @@ pub const SCREENS: &[(&str, fn() -> Box<dyn Screen>)] = &[
     ("lobby_custom_downloading_sample", || Box::new(lobby::LobbyScreen::custom_downloading_sample())),
     ("join", || Box::new(join::JoinScreen::new())),
     ("join_sample", || Box::new(join::JoinScreen::sample())),
+    ("lobby_bluetooth_sample", || Box::new(lobby::LobbyScreen::bluetooth_sample())),
+    ("lobby_bluetooth_asking_sample", || Box::new(lobby::LobbyScreen::bluetooth_asking_sample())),
+    ("join_asking_sample", || Box::new(join::JoinScreen::asking_sample())),
+    ("nearby_bluetooth_sample", || Box::new(nearby::NearbyScreen::bluetooth_sample())),
+    ("nearby_bluetooth_permission_sample", || Box::new(nearby::NearbyScreen::bluetooth_permission_sample())),
     ("join_failed_sample", || Box::new(join::JoinScreen::failed_sample())),
     ("join_keep_failed_sample", || Box::new(join::JoinScreen::failed_keep_sample())),
     ("multiplayer_keeps_sample", || Box::new(multiplayer::MultiplayerScreen::keeps_sample())),
@@ -539,6 +547,10 @@ impl Router {
                     // the menu): leave the online screens and stop at the first other one.
                     while self.stack.len() > 1 && self.stack.last().is_some_and(|s| s.uses_online()) {
                         self.stack.pop();
+                    }
+                    // Only a room that has gone was left: never stay on it.
+                    if self.stack.last().is_some_and(|s| s.uses_online()) {
+                        self.stack = vec![Box::new(home::HomeScreen::new())];
                     }
                 }
             }

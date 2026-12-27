@@ -29,7 +29,7 @@ use crate::proto::{
 };
 use crate::transport::{
     ClientNetEvent, ClientTransport, HostNetEvent, HostTransport, LinkPath, PeerKey,
-    LOCAL_PEER_BASE,
+    is_bluetooth_peer, LOCAL_PEER_BASE,
 };
 use crate::ClientSession;
 use decented_net::migration::{
@@ -176,13 +176,16 @@ fn arming_refusal(host: &HostAuthority, network: &QuicHost, selected: PeerKey) -
         .iter()
         .filter(|h| h.peer < LOCAL_PEER_BASE)
         .collect::<Vec<_>>();
-    if let Some(h) = remote
+    // By door, never by the path a joiner names. Someone still waiting for the
+    // host's yes counts too: they have no name here yet.
+    let bluetooth = remote
         .iter()
-        .find(|h| network.peer_path(h.peer) == Some(LinkPath::Bluetooth))
-    {
+        .find(|h| is_bluetooth_peer(h.peer) || network.is_radio())
+        .map(|h| h.name.as_str())
+        .or(host.pending_joiners().first().map(|_| "a joiner"));
+    if let Some(name) = bluetooth {
         return Some(format!(
-            "Arming is refused while Bluetooth players are in the room ({}).",
-            h.name
+            "Arming is refused while Bluetooth players are in the room ({name})."
         ));
     }
     if let Some(h) = remote

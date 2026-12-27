@@ -26,6 +26,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Over Bluetooth.
+mod bluetooth;
 /// Signed out, and on the same Wi-Fi.
 mod nearby;
 
@@ -1265,10 +1267,14 @@ fn armed_room_config() -> HostConfig {
 
 /// A host phone's session on `handle`, pumped until its room is open.
 fn open_room(cfg: &NetConfig, id: Identity, handle: decented_net::HostHandle) -> OnlineSession {
+    open_room_on(cfg, id, QuicHost::new(handle))
+}
+
+fn open_room_on(cfg: &NetConfig, id: Identity, quic: QuicHost) -> OnlineSession {
     let mut host = OnlineSession::network_host(
         cfg.clone(),
         id,
-        QuicHost::new(handle),
+        quic,
         "Host",
         0,
         armed_room_config(),
@@ -1692,7 +1698,7 @@ fn a_room_with_a_bluetooth_player_refuses_arming_with_a_visible_reason() {
         },
         rx,
     );
-    let mut host = open_room(&cfg, id, room);
+    let mut host = open_room_on(&cfg, id, QuicHost::over_radio(room));
     let (joiner, host_end) = decented_net::virtual_pair("BLE", "host", 256);
     radio.try_send(host_end).expect("the host takes the link");
     let guest_id = approved();

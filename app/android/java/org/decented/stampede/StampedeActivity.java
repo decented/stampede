@@ -12,7 +12,8 @@ import java.io.File;
  * getIntent() on the launch intent. The native side reads getIntent() over JNI
  * (app/src/platform/android.rs) and consumes the link with setData(null).
  *
- * It also hands itself to {@link Updater} (the release kit's: in-app updates and the More games
+ * It also hands itself to BtBridge (Bluetooth games need an Activity to ask for
+ * permissions) and forwards the permission answer, and hands itself to {@link Updater} (the release kit's: in-app updates and the More games
  * installs need an Activity to show Android's install prompt) and tells it when
  * the game comes back to the front.
  */
@@ -22,6 +23,7 @@ public class StampedeActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         Updater.attach(this);
         dropOldUpdaterCache();
+        BtBridge.attach(this);
         tilt = new TiltInput(this);
         super.onCreate(savedInstanceState);
     }
@@ -69,5 +71,11 @@ public class StampedeActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        BtBridge.onPermissionsResult(this, requestCode, permissions, grantResults);
     }
 }

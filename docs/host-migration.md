@@ -320,10 +320,10 @@ document; the protocol lives with Fray.
   - **Refusals before anything is sent.** `HostArming::start` refuses with a
     visible reason when the room is not in the lobby, was opened with an
     online code (relays configured: v0.1 arming is LAN-only), has a Bluetooth
-    player, has a player whose link is not `Lan` (`QuicHost::peer_path`), or
-    the chosen backup is not a seated remote player. Stampede joins have a
-    real path (Fray's `PathKind::Virtual` maps to `LinkPath::Bluetooth`), so
-    the Bluetooth check is a real one, not a constant.
+    player (seated or waiting for the host's yes), has a player whose link is
+    not `Lan` (`QuicHost::peer_path`), or the chosen backup is not a seated
+    remote player. Bluetooth is judged by the door a peer came in by
+    (`is_bluetooth_peer`), never by the path it names.
   - **Phase 1, lobby running.** The host sends `Ask` to the chosen device;
     the answer (`Willing` or `Decline`) arrives through the ordinary
     `HostAuthority::update` path (`take_migration_events`). The client
@@ -1295,8 +1295,8 @@ held `Joined`, so a flapping link holds nothing. Test:
   ACK, and a second attempt with the same coordinators arms.
 - `every_lobby_control_is_refused_while_the_lobby_is_frozen`.
 - `a_player_joining_while_arming_leaves_the_room_unarmed_and_is_seated_after`:
-  a LAN joiner (one Fray host has one path, so a Bluetooth peer cannot reach a
-  LAN room; the unit test `a_held_join_on_any_path_is_seen` holds a Bluetooth
+  a LAN joiner (the Bluetooth door is locked while a room arms, so a Bluetooth
+  peer cannot reach it; the unit test `a_held_join_on_any_path_is_seen` holds a Bluetooth
   `Joined`).
 - `an_unselected_peer_flooding_migration_parts_is_cut_off_at_its_hold_bound`:
   its held `Left` replays once at the thaw. Unit tests in `lobby.rs`:
@@ -1543,10 +1543,11 @@ gap above).
   remains. A standby device that goes (its
   session dropped, or never pumped again) pauses the armed room as backup
   lost: the original's standby watch convicts it.
-- **Bluetooth.** The Stampede app has no separate Bluetooth listener: a
-  room's only listener is its Fray host, arming refuses a room with a
-  Bluetooth player, and once armed the pinned listener refuses every new
-  ordinary joiner.
+- **Bluetooth.** A room's Bluetooth door is a second listener
+  (`race_session::HostLink`). Arming refuses a room with a Bluetooth player or
+  one waiting. Choosing a backup locks the door shut before the room is held,
+  and it stays locked until the room is ordinary again. Once armed the pinned
+  listener refuses every new ordinary joiner.
 - **Watch under load (open).** The tests pump three phones in one thread.
   Under CPU load a pump of over 100 ms has twice starved the standby's
   200 ms watch at the race start, and it promoted while the original was

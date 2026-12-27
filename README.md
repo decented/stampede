@@ -11,8 +11,9 @@ packages do not update themselves. To build from source, see
 
 ## Playing with others
 
-- **Alone or on the same Wi-Fi: no sign-in.** Racing solo, training, designing
-  tracks, and hosting or joining a nearby game all work without an account.
+- **Alone or nearby: no sign-in.** Racing solo, training, designing tracks, and
+  hosting or joining a nearby game, on the same Wi-Fi or over Bluetooth, all
+  work without an account.
 - **Online: sign in with My Signet.** Hosting with a room code, joining by code
   or link, invites and Keeps need it.
 
@@ -20,6 +21,14 @@ Anyone on the same Wi-Fi can join a room they see under Nearby games. There is
 no Accept step, and that includes the Wi-Fi side of an online room. Someone who
 is not signed in shows the others the name they typed, their ostrich and the
 words "not signed in". That name proves nothing about who they are.
+
+**Bluetooth** is for phones close together with no Wi-Fi and no internet. It needs
+Android 10 or later. The host turns it on in the lobby, and the phone remembers
+that. The others tap Look under Nearby games and then Ask. The host says yes or no
+to each of them; until a yes they see only a room number, never the host's name.
+Up to three players can be on Bluetooth in one room, beside the Wi-Fi players.
+Their phones get race updates 15 times a second instead of 30. A room with a
+Bluetooth player in it can't be protected by a backup phone.
 
 ## Layout
 
@@ -200,7 +209,10 @@ adb shell am start -a android.intent.action.VIEW -d "stampede://join#KWTQPM" org
 - **In an online room** a silent foreground service (`RoomService`) keeps the
   network up while the game is in the background.
 - Permissions: INTERNET, ACCESS_NETWORK_STATE, ACCESS_WIFI_STATE,
-  CHANGE_WIFI_MULTICAST_STATE (Nearby play), VIBRATE, WAKE_LOCK,
+  CHANGE_WIFI_MULTICAST_STATE (Nearby play), BLUETOOTH_SCAN, BLUETOOTH_CONNECT
+  and BLUETOOTH_ADVERTISE (location and the older Bluetooth permissions instead on
+  Android 10 and 11; asked for only when the player turns Bluetooth on),
+  VIBRATE, WAKE_LOCK,
   FOREGROUND_SERVICE and FOREGROUND_SERVICE_DATA_SYNC (`RoomService`),
   REQUEST_INSTALL_PACKAGES (in-app updates and More games).
 

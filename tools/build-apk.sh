@@ -211,11 +211,15 @@ mkdir -p "$STAGE/classes" "$STAGE/dex" "$STAGE/test-classes"
 find "$ANDROID_DIR/java" "$KIT/android/java" -name '*.java' | sort > "$STAGE/sources.txt"
 javac --release 11 -Xlint:all -d "$STAGE/classes" -cp "$PLATFORM/android.jar" @"$STAGE/sources.txt"
 
-# The kit's ApkCheck (the package/certificate comparison that gates every install,
-# tested against the vectors the kit's Rust mirror uses too) and RedirectRule (which
+# Framing (pure java.io), the kit's ApkCheck (the package/certificate comparison that
+# gates every install, tested against the vectors the kit's Rust mirror uses too) and RedirectRule (which
 # redirects a download may follow) are unit-tested on the host JDK; the tests are
 # not in the APK.
 command -v java >/dev/null || { echo "ERROR: java not on PATH (a JDK is needed)" >&2; exit 1; }
+javac --release 11 -Xlint:all -d "$STAGE/test-classes" \
+    "$ANDROID_DIR/java/org/decented/stampede/Framing.java" \
+    "$ANDROID_DIR/test/org/decented/stampede/FramingTest.java"
+java -cp "$STAGE/test-classes" org.decented.stampede.FramingTest
 javac --release 11 -Xlint:all -d "$STAGE/test-classes" \
     "$KIT/android/java/dev/forgesworn/release/ApkCheck.java" \
     "$KIT/android/test/dev/forgesworn/release/ApkCheckTest.java" \
@@ -223,6 +227,27 @@ javac --release 11 -Xlint:all -d "$STAGE/test-classes" \
     "$KIT/android/test/dev/forgesworn/release/RedirectRuleTest.java"
 java -cp "$STAGE/test-classes" dev.forgesworn.release.ApkCheckTest "$KIT/vectors/apk-check-vectors.tsv"
 java -cp "$STAGE/test-classes" dev.forgesworn.release.RedirectRuleTest
+
+# Every `native` method BtBridge declares must be a Java_* symbol the .so
+# exports (ble_android.rs also registers them with RegisterNatives).
+NM="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-nm 2>/dev/null | head -1)"
+[ -x "$NM" ] || { echo "ERROR: llvm-nm not found in the NDK" >&2; exit 1; }
+"$NM" -D --defined-only "$STAGE/lib/$ABI/$LIB" | awk '{print $NF}' | grep '^Java_' | sort > "$STAGE/exported.txt"
+javap -p -cp "$STAGE/classes" org.decented.stampede.BtBridge \
+    | sed -n 's/.* native [^ ]* \([A-Za-z0-9_]*\)(.*/Java_org_decented_stampede_BtBridge_\1/p' | sort > "$STAGE/natives.txt"
+[ -s "$STAGE/natives.txt" ] || { echo "ERROR: no native methods found in BtBridge" >&2; exit 1; }
+MISSING="$(comm -23 "$STAGE/natives.txt" "$STAGE/exported.txt")"
+[ -z "$MISSING" ] || { echo "ERROR: BtBridge natives not exported by $LIB:" >&2; echo "$MISSING" >&2; exit 1; }
+# ...and the RegisterNatives table in ble_android.rs must name the same
+# methods with the same descriptors.
+javap -p -s -cp "$STAGE/classes" org.decented.stampede.BtBridge \
+    | awk '/ native /{n=$0; sub(/\(.*/,"",n); sub(/.* /,"",n); getline; sub(/.*descriptor: /,""); print n, $0}' \
+    | sort > "$STAGE/java-sigs.txt"
+sed -n 's/.*m("\([A-Za-z0-9_]*\)", "\([^"]*\)",.*/\1 \2/p' "$REPO/app/src/platform/ble_android.rs" | sort > "$STAGE/rust-sigs.txt"
+if ! diff -u "$STAGE/java-sigs.txt" "$STAGE/rust-sigs.txt" >&2; then
+    echo "ERROR: BtBridge native descriptors differ from ble_android.rs natives()" >&2; exit 1
+fi
+echo "    natives ok: $(tr '\n' ' ' < "$STAGE/natives.txt")"
 
 D8_MODE=--release
 [ "$DIAG" = "1" ] && D8_MODE=--debug

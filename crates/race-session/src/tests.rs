@@ -14,6 +14,7 @@ use crate::proto::LobbyPhase;
 use crate::transport::{LinkPath, LoopClock, LoopbackConfig, LoopbackHub};
 use crate::view::RaceDriver;
 
+mod bluetooth;
 mod jitter;
 mod net_recording;
 
@@ -1963,8 +1964,8 @@ mod keep_pass {
 
     #[test]
     fn an_older_app_cannot_read_a_pass_and_drops_it_so_the_protocol_version_stays_put() {
-        // KeepPass itself needed no bump (12 is the Rose and the cake queue).
-        assert_eq!(PROTO_VERSION, 12, "a bump would make every older app refuse the host; KeepPass is an appended variant instead");
+        // KeepPass itself needed no bump (12 is the Rose and the cake queue, 13 is Bluetooth's Accept).
+        assert_eq!(PROTO_VERSION, 13, "a bump would make every older app refuse the host; KeepPass is an appended variant instead");
         let bytes = encode(&ToClient::KeepPass(PASS));
         assert_eq!(bytes[0], 10);
         assert!(decode::<OldToClient>(&bytes).is_none(), "an older app's decode fails, and it ignores a message that fails to decode");
@@ -1983,9 +1984,9 @@ mod keep_pass {
     #[test]
     fn a_session_that_cannot_decode_a_message_stays_in_the_room_and_reads_the_next_one() {
         // What an older app does with a message it does not know. The index is one past
-        // the last variant (`NotSignedIn`, the newest), so it is unknown to this build too; the
+        // the last variant (`HostKey`, the newest), so it is unknown to this build too; the
         // assert below proves it rather than trusting a number.
-        let unknown = encode(&ToClient::NotSignedIn { seats: Vec::new() })[0] + 1;
+        let unknown = encode(&ToClient::HostKey { key: [0; 32], sig: [0; 64] })[0] + 1;
         assert!(decode::<ToClient>(&[unknown, 1, 2, 3]).is_none(), "index {unknown} must be beyond the last variant");
         let (clock, t) = LoopClock::manual();
         t.store(100_000, Ordering::Relaxed);

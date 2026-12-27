@@ -4,6 +4,10 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod ble;
+#[cfg(target_os = "android")]
+mod ble_android;
+pub mod ble_fake;
 pub mod data_dir;
 pub mod lan;
 pub mod lifecycle;

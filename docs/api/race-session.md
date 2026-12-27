@@ -90,13 +90,69 @@ or invite refuses it even when the code resolves on the same Wi-Fi.
 
 The host lists the seats of guests in `ToClient::NotSignedIn` (index 12) after
 the lobby whenever they change; `ClientSession::not_signed_in(seat)` reads it. An
-older app drops the message, so `PROTO_VERSION` stays 12. It is only the host's
+older app drops the message, so it needed no new `PROTO_VERSION`. It is only the host's
 word, for drawing: whether a joiner accepts an unapproved host, and whether its
 session outlives its own approval, depend on how it dialled and nothing else.
 `ClientSession` passes every name it hands the app through `proto::shown_name`,
 which takes out ticks, badges and other symbols and anything invisible, so a
 typed name cannot look verified. Names on the wire are unchanged. Arming a backup is
 refused while anyone in the room, the host included, is a guest.
+
+#### The Bluetooth door
+
+`HostLink` (`door.rs`) is one room with two doors: the `QuicHost` on the network, and
+while Bluetooth is on a second one made by `host_virtual_room` and fed by the radio.
+`open_bluetooth`, `close_bluetooth` (whoever is in stays) and `lock_bluetooth` (while a
+room is arming or protected) work it. The door a peer used is in its number
+(`is_bluetooth_peer`): network peers, Bluetooth peers and the host's own player have
+ranges that never meet, and a peer's claim about its path decides nothing.
+
+**Accept.** A Bluetooth peer that says hello waits (`HostAuthority::pending_joiners`,
+`ClientPhase::Waiting`) for `accept_pending` or `decline_pending`. It has no seat, gets
+no lobby and nothing it sends is acted on. The network door has no such step.
+
+| Limit | Value |
+|---|---|
+| Time for the host to answer (`PENDING_MS`) | 60 s |
+| People waiting at once (`MAX_PENDING`) | 3 |
+| A link that never says hello (`HELLO_MS`) | let go after 10 s |
+| Such links at once (`MAX_SILENT`) | 4, then the oldest goes (never one under 1.5 s old) |
+| Bluetooth players in a room (`MAX_BLUETOOTH_PLAYERS`) | 3 |
+
+No, no answer and too many are told in words (`HOST_SAID_NO`, `HOST_NO_ANSWER`,
+`TOO_MANY_WAITING`, `BLUETOOTH_FULL`), and none of them is a ban. The door has more
+links than all these need together, so silent ones never keep a real player out.
+
+**What a joiner learns.** Before a yes: the radio room id. The welcome is signed by a
+key made for that opening of the door (`virtual_door_key`), carries no approval, and
+names the room by its id. Withholding the approval alone would still show the host's
+lasting game key. After a yes the host sends `HostAttestation` and `HostKey`, a
+signature by its game key over the door key; the client accepts nothing else first.
+A signed-in host is then shown as verified and a signed-out one as "not signed in".
+An approval for another key counts as none.
+
+**Rate.** Bluetooth peers get snapshots at 15 Hz and Wi-Fi peers at 30 Hz, chosen by
+door. The client works out its interpolation delay and the net report from the gap
+between the snapshots it gets, so a 30 Hz link behaves as before. A Bluetooth client
+sends its inputs two at a time. Queues are short (`BLUETOOTH_LOSSY_QUEUE`, 2,048 B):
+on a slow link a long queue is only lag.
+
+Measured over 40 s on two tracks and an arena (bytes before QUIC and the radio's
+framing; `tests/bluetooth.rs` in `src/` prints them):
+
+| Racers | Snapshot mean / 95% / most | Down at 15 Hz | At 30 Hz |
+|---|---|---|---|
+| 2 | 466 / 486 / 486 B | 56 kbit/s | 112 kbit/s |
+| 4 | 599 / 657 / 753 B | 72 kbit/s | 144 kbit/s |
+| 8 | 833 / 902 / 958 B | 100 kbit/s | 200 kbit/s |
+
+With the headers and the inputs, a Bluetooth player in a room of eight costs about
+128 kbit/s. The cap of three assumes the host's radio carries 500 kbit/s in all, which
+is a guess on the low side for LE 1M with several links: 3 x 128 = 384 kbit/s, 77%.
+Over a simulated radio with that limit and 20 ms of delay a race of eight with three
+Bluetooth players stays playable; at 400 kbit/s it does not. Fray's own limit is 32
+links. The snapshot budget is not smaller for Bluetooth: most of a snapshot is the
+racers themselves, and trimming the rest would hide hazards.
 
 `host_with_local_player` joins the host's own player through a zero-latency
 loopback beside the remote transport (`MuxHostTransport`). `me` is a normal
@@ -789,7 +845,13 @@ the app lobby flow or constitute process-kill, phone or recovery-timing evidence
 the separate subprocess kill trial (see "Dedicated test host and benchmark")
 does the process kill and recovery timing on localhost.
 
-## Wire protocol (`proto.rs`, `PROTO_VERSION = 12`)
+## Wire protocol (`proto.rs`, `PROTO_VERSION = 13`)
+
+Version 13: the Bluetooth door. `ToClient` gains `Waiting` (index 13),
+`HostAttestation` (14) and `HostKey` (15), at the end. An older app would drop
+`Waiting` and give up without a word, so it is refused with the version in the reason.
+Nothing that was there before changed shape. Checkpoints name the protocol version, so
+their bytes differ from version 12 in that number alone.
 
 Version 12: the Shared Cake takes the others' good power-ups and stacks them, and the
 Rose sends a rose seller. `Item::Rose` is the last variant (wire index 15; items travel
