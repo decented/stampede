@@ -838,7 +838,9 @@ QUIC connections:
   commit.
 - **Admission on every frame and output.** `QuicHost` closes a connection
   whose My Signet approval has expired before it reads that connection's
-  frames, so none reaches a queue. `publish` re-checks the recipient's
+  frames, so none reaches a queue. (An unprotected room keeps a peer who came
+  in nearby as a guest instead; a protected one has no guests, and arming is
+  refused while anyone in the room is not signed in.) `publish` re-checks the recipient's
   approval for every output and frames nothing to an expired one. The
   original's and the standby's runtime keys never get a remote player route:
   the standby device's seat rides the pair link's shared sender.

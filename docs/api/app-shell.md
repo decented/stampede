@@ -266,17 +266,46 @@ takes it off. The free default (no `kit` in the file) is helmet, bare eyes and n
 `Services::account` owns the shared `decented-signet` instance and asynchronous
 sign-in, online approval and sign-out handles. The engine pumps it both during
 frames and background ticks, reconnects on resume, and runs a silent room
-service while an approval is waiting. Unsigned accounts are sent to `signin`
-before screen input, including Back during an existing fade. Headless shots
-and unit harnesses stage screens without persisted accounts; real network
-entry points always reload and check approval independently.
+service while an approval is waiting. Headless shots and unit harnesses stage
+screens without persisted accounts; real network entry points always reload and
+check approval independently.
 
-`AccountScreen` stages required login, online approval or Settings account
-controls. Deferred join/Nearby screens wait behind approval; designer Invite
-retains the current draft below it. `identity_for_online` supplies the same
-runtime key to QUIC with its verified signed attestation. `QuicHost` checks
-peer admission and expiry; `QuicClient` verifies its host before reporting a
-connection. Local loopbacks need no network identity.
+**Only online play needs a sign-in.** The app opens on Home and never on a
+sign-in page. Racing alone, training, the track designer, settings, and hosting
+or joining on the same Wi-Fi all work signed out. These need My Signet and a
+valid approval: Host online, joining by code or link, invites, and Keeps.
+
+- The gate goes by what a screen is about to do. `Screen::needs_online()` is
+  true for a join by code, link or invite and for a lobby about to open an
+  online room; the engine puts `AccountScreen::online(next)` in front of those.
+  A tap that opens a room itself calls `account::gate(ctx)` first (or
+  `gate_track` for a shared track). That page offers "Play nearby without
+  signing in", which goes to Nearby, or hosts the track nearby.
+- `identity_for_online` refuses without a valid approval, and every online
+  constructor of `OnlineSession` uses it, so the gate is not the only check.
+  `identity_for_nearby` never refuses: it carries the approval while it is
+  valid and nothing otherwise. Only `OnlineSession::host_nearby`,
+  `host_nearby_custom` and `join_nearby` use it, all with a `lan_only` network
+  config (no relay, no STUN).
+- `Profile.name` is the name the player typed. `Profile::shown_name()` is what
+  others see: the persona's name while online play is approved, else the typed
+  one. The persona's name is never saved over it. It is changed in Settings or
+  at the top of the Nearby screen.
+- When an approval ends, a session for which `OnlineSession::needs_approval()`
+  is true ends as before (an online room, a join by code or invite, a protected
+  room). A game on the same Wi-Fi goes on, with the player as a guest.
+
+**On the same Wi-Fi anyone can join a room.** There is no Accept step: a phone
+on the network that sees the room in Nearby can join it, signed in or not, and
+this is also true of the Wi-Fi side of an online room. Others see a guest's
+typed name, their ostrich and the words "not signed in" under the name. No
+persona and no approval is sent. The game's own random network key for that
+phone is, as for every player. The name proves nothing about who it is.
+"Protect this room" needs everyone signed in and says so.
+
+`QuicHost` checks peer admission and expiry; `QuicClient` checks its host
+before reporting a connection (see "Who may join" in
+[race-session.md](race-session.md)). Local loopbacks need no network identity.
 
 Designer `Move` drags a short section using the gesture's original line as a
 baseline, reshapes it, preserves feature positions along the lap and commits

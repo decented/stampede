@@ -63,6 +63,36 @@ let cfg = HostConfig { track: TrackId::Dune, laps: 3, bots: 5, bot_level: BotLev
 let (mut host, mut me) = host_with_local_player(Some(Box::new(quic)), cfg, "Ann", 2);
 // no remote side (practice with a lobby, or Nearby off): pass None.
 ```
+#### Who may join
+
+The host decides from the door a peer came in by, never from what the peer says
+about its path (`PathKind` is the joiner's own claim).
+
+| Came in by | Needs a My Signet approval |
+|---|---|
+| The room code, an invite, anything else | Always, on the same Wi-Fi too |
+| The LAN door (`Admission::Lan`: it proved the token the room advertises on the local network) | Not if `QuicHost::set_nearby_guests(true)` |
+| A virtual host (`host_virtual_room`: a radio link the host itself opened) | Not if `set_nearby_guests(true)` |
+
+`set_nearby_guests` is off by default. The phone app turns it on for the rooms it
+hosts; the headless host and Keeps leave it off. It is not part of the
+checkpoint, so a restored or successor host starts with it off, and a room with
+an admission gate takes no guests at all. Someone let in without an approval is a
+**guest**: `HostTransport::guest(peer)`. An approval that does not check out is
+dropped, not kept or passed on, and its sender is a guest if they may be one.
+Anyone else is disconnected with `SIGN_IN_TO_JOIN`, not banned, so they can still
+come in nearby. When an approval runs out during a game, a peer who came in
+nearby stays as a guest and any other is disconnected.
+
+`QuicClient` refuses a host with no valid approval unless this phone dialled it
+nearby: `join_nearby` (which forces `lan_only`) or `join_virtual`. A join by code
+or invite refuses it even when the code resolves on the same Wi-Fi.
+
+The host lists the seats of guests in `ToClient::NotSignedIn` (index 12) after
+the lobby whenever they change; `ClientSession::not_signed_in(seat)` reads it. An
+older app drops the message, so `PROTO_VERSION` stays 12. Arming a backup is
+refused while anyone in the room, the host included, is a guest.
+
 `host_with_local_player` joins the host's own player through a zero-latency
 loopback beside the remote transport (`MuxHostTransport`). `me` is a normal
 `ClientSession`: it appears in the lobby, readies up, races with prediction.
@@ -488,11 +518,11 @@ the player to confirm the host as for a code join. An expired or revoked invite 
 leave the Keep silent. A relay can also reject the join offer. When the join gives
 up in either case the app says it couldn't reach the Keep. A refusal after the
 handshake can look like the host leaving.
-The joiner must send a My Signet approval as for any join. Other exports for the
+The joiner must send a My Signet approval, as for a join by code. Other exports for the
 Keep's side: `Admission`, `InviteId`, `JoinInfo`, `QuicHost::set_admission_gate`
 (a closure run after the persona check that may refuse, with the joiner's verified
 persona and which admission it proved) and `QuicHost::peers_admitted_by`. A host with
-no gate, such as the phone app's, admits exactly as before.
+no gate, such as the phone app's, admits as "Who may join" above says.
 
 **Return pass.** A Keep can send a player it has admitted (by code or on the local
 network) the same pair a link carries, so the app can save the Keep to My Keeps
@@ -512,7 +542,9 @@ let rooms: Vec<LanRoom> = browser.poll();                // name, code, player_c
 let link = race_session::join_nearby(&net, &id, &rooms[0]);
 let mut s = ClientSession::new(Box::new(link), "Ann", 3);
 ```
-Hosting once is both: `host_room` gives the code and the beacon.
+Hosting once is both: `host_room` gives the code and the beacon. For a room that is
+only on this network, pass `net.lan_only()`. `join_nearby` needs no approval on
+either side and makes no internet connection.
 
 ### Battle online ("Feather Frenzy")
 
