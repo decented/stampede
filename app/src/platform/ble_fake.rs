@@ -56,6 +56,8 @@ pub struct FakeBle {
     device_id: String,
     state: Mutex<BleState>,
     scanning: AtomicBool,
+    /// See [`Ble::advertising_ended`].
+    ended: AtomicBool,
 }
 
 impl FakeBle {
@@ -66,7 +68,7 @@ impl FakeBle {
             a.next_device += 1;
             format!("fake-{}", a.next_device)
         };
-        FakeBle { air, device_id, state: Mutex::new(BleState::Ready), scanning: AtomicBool::new(false) }
+        FakeBle { air, device_id, state: Mutex::new(BleState::Ready), scanning: AtomicBool::new(false), ended: AtomicBool::new(false) }
     }
 
     pub fn device_id(&self) -> &str {
@@ -77,7 +79,9 @@ impl FakeBle {
     pub fn set_state(&self, s: BleState) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
         if s != BleState::Ready {
-            self.stop_advertising();
+            if self.air.lock().hosts.remove(&self.device_id).is_some() {
+                self.ended.store(true, Ordering::Relaxed);
+            }
             self.scanning.store(false, Ordering::Relaxed);
         }
     }
@@ -129,6 +133,7 @@ impl Ble for FakeBle {
 
     fn start_advertising(&self, mut ad: BleAdvert) -> Result<HostLinks, String> {
         self.ready()?;
+        self.ended.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(HOST_QUEUE);
         let mut a = self.air.lock();
         a.next_psm = a.next_psm.wrapping_add(1);
@@ -139,7 +144,12 @@ impl Ble for FakeBle {
         Ok(rx)
     }
 
+    fn advertising_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
     fn stop_advertising(&self) {
+        self.ended.store(false, Ordering::Relaxed);
         if self.air.lock().hosts.remove(&self.device_id).is_some() {
             log::info!("fake-ble: {} stopped advertising", self.device_id);
         }

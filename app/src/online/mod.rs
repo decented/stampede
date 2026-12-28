@@ -263,6 +263,8 @@ pub struct OnlineSession {
     /// Hosted for, or joined from, the same Wi-Fi: it needs no My Signet
     /// approval. Set where the session is made, never worked out from it.
     nearby: bool,
+    /// What keeps the Bluetooth door as the host wants it.
+    bt: bluetooth::Upkeep,
 }
 
 /// An away period this long counts as "you left the game" in messages.
@@ -306,6 +308,7 @@ impl OnlineSession {
             keep_key: None,
             resumed_at: None,
             nearby: false,
+            bt: Default::default(),
         }
     }
 
@@ -557,6 +560,7 @@ impl OnlineSession {
         // The role first: plain play, or every armed object in its order.
         self.drive(input, now);
         self.lock_bluetooth_while_armed();
+        self.bluetooth_upkeep();
         let active = self.active_custom;
         let activated = self
             .me()

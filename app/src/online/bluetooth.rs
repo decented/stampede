@@ -11,6 +11,7 @@ use race_session::host::HOST_NO_ANSWER;
 use race_session::{BluetoothStatus, HostAuthority, PeerKey, PendingJoiner, Radio};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// All anyone in range learns of a room: "Bluetooth game 1A2B".
 fn room_name(advert: &BleAdvert) -> String {
@@ -34,8 +35,67 @@ impl Radio for BleRadio {
     fn advertising_error(&self) -> Option<String> {
         self.ble.advertising_error()
     }
+    fn has_ended(&self) -> bool {
+        self.ble.advertising_ended()
+    }
     fn room_label(&self) -> String {
         self.advert.room_label()
+    }
+}
+
+/// A door that lasted this long worked.
+const STEADY: Duration = Duration::from_secs(10);
+/// A door that ended by itself opens again no sooner than this after it opened,
+const REOPEN: Duration = Duration::from_secs(2);
+/// and after this many short-lived ones in a row it takes a tap.
+const REOPEN_MOST: u8 = 3;
+const KEEPS_STOPPING: &str = "Bluetooth keeps stopping on this phone.";
+
+/// Keeps a hosted room's Bluetooth door as the host wants it, as far as the
+/// radio can, whatever screen is on top and in the background. It never asks
+/// the phone for anything: that takes a tap.
+#[derive(Default)]
+pub(super) struct Upkeep {
+    radio: Option<Arc<dyn Ble>>,
+    want: bool,
+    /// Why the door did not open. It is tried again after a tap, or once the
+    /// radio has been off.
+    error: Option<String>,
+    /// When the door that should be open now was opened.
+    opened: Option<Instant>,
+    /// Doors in a row that ended soon, with the radio on all along.
+    short: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Stay,
+    Close,
+    Open,
+}
+
+impl Upkeep {
+    fn step(&mut self, door: &BluetoothStatus, radio_on: bool, may_open: bool, now: Instant) -> Step {
+        if !radio_on {
+            // What went wrong went wrong with the radio as it was.
+            (self.error, self.opened, self.short) = (None, None, 0);
+            return if *door == BluetoothStatus::Off { Step::Stay } else { Step::Close };
+        }
+        let age = self.opened.map(|at| now.saturating_duration_since(at));
+        match door {
+            BluetoothStatus::On { .. } if age.is_some_and(|age| age >= STEADY) => self.short = 0,
+            BluetoothStatus::Off if self.want && self.error.is_none() && may_open => match age {
+                Some(age) if age < REOPEN => {}
+                Some(_) if self.short >= REOPEN_MOST => self.error = Some(KEEPS_STOPPING.into()),
+                Some(_) => {
+                    self.short += 1;
+                    return Step::Open;
+                }
+                None => return Step::Open,
+            },
+            _ => {}
+        }
+        Step::Stay
     }
 }
 
@@ -62,8 +122,39 @@ impl OnlineSession {
         Ok(())
     }
 
-    /// Turn Bluetooth off. Players already in stay; whoever is waiting is told no.
+    /// Whether the host wants Bluetooth on, and the radio to use. The room sees
+    /// to it from then on, in every [`Self::pump`].
+    pub fn keep_bluetooth(&mut self, radio: Arc<dyn Ble>, want: bool) {
+        self.bt.radio = Some(radio);
+        self.bt.want = want;
+    }
+
+    /// Why the door would not open, if it was tried.
+    pub fn bluetooth_error(&self) -> Option<&str> {
+        self.bt.error.as_deref()
+    }
+
+    pub(super) fn bluetooth_upkeep(&mut self) {
+        let Some(radio) = self.bt.radio.clone().filter(|_| self.host.is_some()) else { return };
+        let (door, may_open) = (self.bluetooth(), self.may_have_bluetooth() && self.room_ready());
+        match self.bt.step(&door, radio.state() == BleState::Ready, may_open, Instant::now()) {
+            Step::Stay => {}
+            Step::Close => self.close_bluetooth(),
+            Step::Open => match self.start_bluetooth(radio) {
+                Ok(()) => self.bt.opened = Some(Instant::now()),
+                Err(why) => self.bt.error = Some(why),
+            },
+        }
+    }
+
+    /// Turn Bluetooth off, until the host wants it on again. Players already in
+    /// stay; whoever is waiting is told no.
     pub fn stop_bluetooth(&mut self) {
+        self.bt = Upkeep::default();
+        self.close_bluetooth();
+    }
+
+    fn close_bluetooth(&mut self) {
         if let Some(host) = self.host.as_mut() {
             host.drop_waiting(HOST_NO_ANSWER);
         }
@@ -126,6 +217,7 @@ impl OnlineSession {
                 host.drop_waiting(HOST_NO_ANSWER);
             }
             link.lock_bluetooth(lock);
+            self.bt.opened = None;
         }
     }
 
@@ -142,5 +234,61 @@ impl OnlineSession {
         s.nearby = true;
         s.autopilot = Self::dev_autopilot(data_dir);
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on() -> BluetoothStatus {
+        BluetoothStatus::On { room: "1A2B".into() }
+    }
+
+    fn wanted() -> (Upkeep, Instant) {
+        (Upkeep { want: true, ..Default::default() }, Instant::now())
+    }
+
+    #[test]
+    fn a_radio_that_keeps_stopping_is_tried_a_few_times_and_then_said_plainly() {
+        let (mut up, mut now) = wanted();
+        assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Open);
+        for _ in 0..REOPEN_MOST {
+            up.opened = Some(now);
+            assert_eq!(up.step(&on(), true, true, now), Step::Stay);
+            assert_eq!(up.step(&BluetoothStatus::Off, true, true, now + REOPEN / 2), Step::Stay, "not at once");
+            now += REOPEN;
+            assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Open);
+        }
+        up.opened = Some(now);
+        now += REOPEN;
+        assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Stay);
+        assert_eq!(up.error.as_deref(), Some(KEEPS_STOPPING));
+        assert_eq!(up.step(&BluetoothStatus::Off, true, true, now + STEADY), Step::Stay, "it takes a tap");
+        // ...or the radio going off and on, which is a new start.
+        assert_eq!(up.step(&BluetoothStatus::Off, false, true, now), Step::Stay);
+        assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Open);
+    }
+
+    #[test]
+    fn a_door_that_worked_for_a_while_does_not_count_against_the_radio() {
+        let (mut up, mut now) = wanted();
+        for _ in 0..10 {
+            up.opened = Some(now);
+            now += STEADY;
+            assert_eq!(up.step(&on(), true, true, now), Step::Stay);
+            assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Open);
+        }
+    }
+
+    #[test]
+    fn it_opens_nothing_unwanted_or_not_allowed_and_closes_what_the_radio_dropped() {
+        let (mut up, now) = wanted();
+        assert_eq!(up.step(&BluetoothStatus::Off, true, false, now), Step::Stay);
+        assert_eq!(up.step(&on(), false, true, now), Step::Close);
+        assert_eq!(up.step(&BluetoothStatus::Failed("no".into()), false, true, now), Step::Close);
+        assert_eq!(up.step(&BluetoothStatus::Failed("no".into()), true, true, now), Step::Stay, "that takes a tap");
+        up.want = false;
+        assert_eq!(up.step(&BluetoothStatus::Off, true, true, now), Step::Stay);
     }
 }

@@ -61,8 +61,6 @@ pub struct LobbyScreen {
     sample_downloading: bool,
     /// Screenshots: a guest of the Keep with this key (a real session proves it by its link).
     sample_keep: Option<[u8; 32]>,
-    /// Why Bluetooth would not start, until the host tries again.
-    bt_error: Option<String>,
     /// The joiner the card asks about, and how long it has.
     asking: Option<(PeerKey, f32)>,
     /// Screenshots: Bluetooth on, and perhaps someone asking.
@@ -93,7 +91,7 @@ impl LobbyScreen {
 
     /// The lobby of the session in the app's slot.
     pub fn new() -> LobbyScreen {
-        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None, bt_error: None, asking: None, sample_bt: None }
+        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None, asking: None, sample_bt: None }
     }
 
     /// The lobby of `s`, which it puts in the slot on its first frame.
@@ -187,22 +185,14 @@ impl LobbyScreen {
         LobbyScreen { sample_bt: Some(Some(asking)), ..LobbyScreen::lobby_sample() }
     }
 
-    /// Keep the room's Bluetooth as the host wants it, as far as the radio can.
-    /// Never asks the phone for anything: that takes a tap.
+    /// Tell the room whether the host wants Bluetooth on. The room sees to it,
+    /// here and when this screen is gone.
     fn bluetooth_tick(&mut self, ctx: &mut Ctx) {
         // Choosing a backup needs the Bluetooth door shut.
         let hold = self.protect.is_some() || self.protect_sheet || self.sample;
         let want = ctx.profile.bluetooth_host && !hold;
-        let state = ctx.radio.state();
         let radio = ctx.radio;
-        let error = &mut self.bt_error;
-        ctx.online.with(|s| match s.bluetooth() {
-            BluetoothStatus::On { .. } if state != BleState::Ready => s.stop_bluetooth(),
-            BluetoothStatus::Off if want && state == BleState::Ready && error.is_none() && s.may_have_bluetooth() && s.room_ready() => {
-                *error = s.start_bluetooth(radio.clone()).err();
-            }
-            _ => {}
-        });
+        ctx.online.with(|s| s.keep_bluetooth(radio.clone(), want));
     }
 
     fn bluetooth_act(&mut self, ctx: &mut Ctx, act: Do) {
@@ -212,7 +202,6 @@ impl LobbyScreen {
         if matches!(act, Do::On | Do::Off) {
             // Off first: a door that failed is closed before it is tried again.
             ctx.online.with(|s| s.stop_bluetooth());
-            self.bt_error = None;
             ctx.profile.bluetooth_host = act == Do::On;
             ctx.save_profile();
         }
@@ -608,7 +597,7 @@ impl Screen for LobbyScreen {
             keep_link: self.sample_keep.or_else(|| s.keep_key()).and_then(|key| crate::keeps::keep_invite_link(&key)),
             bt: match &self.sample_bt {
                 Some(_) => bluetooth::host_line(&BluetoothStatus::On { room: "1A2B".into() }, radio, true, None),
-                None if s.may_have_bluetooth() => bluetooth::host_line(&s.bluetooth(), radio, want_bt, self.bt_error.as_deref()),
+                None if s.may_have_bluetooth() => bluetooth::host_line(&s.bluetooth(), radio, want_bt, s.bluetooth_error()),
                 None => None,
             },
             asking: match &self.sample_bt {

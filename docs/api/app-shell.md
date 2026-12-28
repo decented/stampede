@@ -326,12 +326,18 @@ question), `platform/ble*.rs` and, in Java, `BtBridge` and `Framing`.
   scans only once the player taps Look (`Profile::bluetooth_look`), only while it is
   open, and never while connecting. A remembered choice is used only when the radio
   is ready: `request_permission` and `request_enable` are called from a tap alone.
+- The room keeps the door as the host wants it (`OnlineSession::keep_bluetooth`, seen
+  to in every `pump`: in the lobby, in a race and in the background). When the phone's
+  Bluetooth goes off the door closes, and it opens again by itself when Bluetooth is back,
+  also when it was gone too briefly to be seen (`Ble::advertising_ended`). A radio that
+  keeps stopping is left alone after a few tries, and the lobby says so. Turning
+  Bluetooth off or leaving the room ends all of this.
 - What goes on the air is the service UUID, Stampede's own, and a random room id
   made each time Bluetooth is turned on. See "The Bluetooth door" in
   [race-session.md](race-session.md) for what a joiner learns and when.
 - Whoever asks appears on a card in the lobby, first come first. A card takes no
   answer for its first half second, so a tap meant for one person can't let in the next.
-- The door is shut while "Protect this room" is open, and locked from the moment a
+- The door does not open while "Protect this room" is on screen, and it is shut and locked from the moment a
   backup is chosen until the room is ordinary again.
 - `Ctx::radio` is the radio. A device that can't do it (desktop, Android 9 or older,
   no LE advertising) reports `BleState::Unsupported`, and no screen mentions Bluetooth.

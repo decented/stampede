@@ -27,8 +27,10 @@ const GEN_SHIFT: u32 = 20;
 const RAW_END: PeerKey = 1 << GEN_SHIFT;
 /// Openings one room may make.
 const GEN_END: u32 = 1 << (30 - GEN_SHIFT);
-/// The radio says a moment later that it could not advertise: ask after this.
+/// The radio says a moment later that it could not advertise: ask after this,
 const ADVERT_CHECK_AFTER: Duration = Duration::from_secs(1);
+/// and this often from then on, as it can also stop later.
+const ADVERT_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// Why the Bluetooth door will not open while the room arms or is protected.
 pub const BLUETOOTH_LOCKED: &str = "Bluetooth stays off while the room is protected.";
@@ -40,6 +42,11 @@ pub trait Radio: Send {
     fn stop_advertising(&self);
     /// Why the radio could not advertise, in the player's words.
     fn advertising_error(&self) -> Option<String>;
+    /// Advertising had begun and has ended without being told to: the phone's
+    /// Bluetooth went off, and may be on again by now.
+    fn has_ended(&self) -> bool {
+        false
+    }
     /// The room as joiners see it before they are let in ("1A2B").
     fn room_label(&self) -> String;
 }
@@ -59,8 +66,8 @@ struct Door {
     gen: u32,
     host: Box<dyn HostTransport>,
     radio: Box<dyn Radio>,
-    opened: Instant,
-    checked: bool,
+    /// When to ask the radio next whether it still advertises.
+    check_at: Instant,
 }
 
 struct Inner<L> {
@@ -143,7 +150,7 @@ impl<L: HostTransport> HostLink<L> {
         g.failed = None;
         let gen = g.next_gen;
         g.next_gen += 1;
-        g.bt = Some(Door { gen, host, radio, opened: Instant::now(), checked: false });
+        g.bt = Some(Door { gen, host, radio, check_at: Instant::now() + ADVERT_CHECK_AFTER });
         Ok(())
     }
 
@@ -238,9 +245,14 @@ impl<L> Inner<L> {
     }
 
     fn check_advertising(&mut self) {
-        let Some(door) = self.bt.as_mut().filter(|d| !d.checked && d.opened.elapsed() >= ADVERT_CHECK_AFTER) else { return };
-        door.checked = true;
-        if let Some(why) = door.radio.advertising_error() {
+        let now = Instant::now();
+        let Some(door) = self.bt.as_mut().filter(|d| now >= d.check_at) else { return };
+        door.check_at = now + ADVERT_CHECK_EVERY;
+        if door.radio.has_ended() {
+            // No fault of the door: it may be opened again.
+            log::info!("[bt] the radio stopped by itself: door closed");
+            self.close_bluetooth(true);
+        } else if let Some(why) = door.radio.advertising_error() {
             log::warn!("[bt] advertising failed: {why}");
             self.close_bluetooth(true);
             self.failed = Some(why);
@@ -503,6 +515,7 @@ mod tests {
     struct TestRadio {
         stopped: Arc<AtomicU32>,
         error: Option<String>,
+        ended: Arc<AtomicU32>,
     }
 
     impl Radio for TestRadio {
@@ -511,6 +524,9 @@ mod tests {
         }
         fn advertising_error(&self) -> Option<String> {
             self.error.clone()
+        }
+        fn has_ended(&self) -> bool {
+            self.ended.load(Ordering::Relaxed) > 0
         }
         fn room_label(&self) -> String {
             "1A2B".into()
@@ -647,9 +663,29 @@ mod tests {
         link.open_bluetooth(Box::new(hub().host()), Box::new(radio.clone())).unwrap();
         link.poll();
         assert!(matches!(link.bluetooth(), BluetoothStatus::On { .. }), "not asked at once");
-        link.lock().bt.as_mut().unwrap().opened = Instant::now() - ADVERT_CHECK_AFTER;
+        link.lock().bt.as_mut().unwrap().check_at = Instant::now();
         link.poll();
         assert_eq!(link.bluetooth(), BluetoothStatus::Failed("no room on the radio".into()));
         assert_eq!(radio.stopped.load(Ordering::Relaxed), 1);
+    }
+
+    /// Long after a good start, too. The door is off, not at fault, and opens again.
+    #[test]
+    fn a_radio_that_stops_by_itself_closes_the_door_and_it_can_open_again() {
+        let (_lan, mut link) = room();
+        let (_bt, radio) = open(&link);
+        let ask = |link: &mut HostLink<crate::transport::LoopbackHost>| {
+            link.lock().bt.as_mut().unwrap().check_at = Instant::now();
+            link.poll();
+        };
+        for _ in 0..3 {
+            ask(&mut link);
+            assert!(matches!(link.bluetooth(), BluetoothStatus::On { .. }));
+        }
+        radio.ended.store(1, Ordering::Relaxed);
+        ask(&mut link);
+        assert_eq!((link.bluetooth(), radio.stopped.load(Ordering::Relaxed)), (BluetoothStatus::Off, 1));
+        open(&link);
+        assert!(matches!(link.bluetooth(), BluetoothStatus::On { .. }));
     }
 }

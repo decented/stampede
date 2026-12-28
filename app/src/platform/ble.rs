@@ -249,6 +249,12 @@ pub trait Ble: Send + Sync {
     fn advertising_error(&self) -> Option<String> {
         None
     }
+    /// Advertising had been started and has ended without `stop_advertising`:
+    /// Bluetooth went off, even if it is on again by now. False again after
+    /// the next `start_advertising` or `stop_advertising`.
+    fn advertising_ended(&self) -> bool {
+        false
+    }
     fn start_scan(&self) -> Result<(), String>;
     fn stop_scan(&self);
     /// Why scanning isn't finding anything, if the radio said so after

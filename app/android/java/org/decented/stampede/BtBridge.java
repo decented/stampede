@@ -83,7 +83,9 @@ public final class BtBridge {
     /** adapterState() values; UNKNOWN until the worker has looked once. */
     static final int ADAPTER_UNKNOWN = -1, ADAPTER_UNSUPPORTED = 0, ADAPTER_OFF = 1, ADAPTER_ON = 2;
     /** advertiseStatus(): 0 idle or starting, 1 advertising, negative = -AdvertiseCallback code or: */
-    static final int ADVERT_NO_ADVERTISER = -100, ADVERT_LISTEN_FAILED = -101;
+    static final int ADVERT_NO_ADVERTISER = -100, ADVERT_LISTEN_FAILED = -101,
+            /** It was listening and stopped by itself: Bluetooth went off, and may be on again. */
+            ADVERT_ENDED = -102;
     /** scanStatus(): 0 idle or starting, 1 scanning, negative = -ScanCallback code or: */
     static final int SCAN_LOCATION_OFF = -200, SCAN_NO_SCANNER = -201;
 
@@ -221,6 +223,9 @@ public final class BtBridge {
                 if (Build.VERSION.SDK_INT >= 29 && c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)) {
                     BluetoothAdapter a = adapter();
                     adapter = a == null ? ADAPTER_UNSUPPORTED : a.isEnabled() ? ADAPTER_ON : ADAPTER_OFF;
+                    if (adapter != ADAPTER_ON && sServer != null) {
+                        sAdvertStatus = ADVERT_ENDED;
+                    }
                 }
                 if (Build.VERSION.SDK_INT >= 29 && Build.VERSION.SDK_INT < 31) {
                     LocationManager lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
@@ -424,6 +429,14 @@ public final class BtBridge {
         } catch (Throwable t) {
             // stopHost closed the server socket, or the radio went away.
             Log.i(TAG, "bt: accept loop ended (" + t.getMessage() + ")");
+            // On the worker, as stopHost is: only the host still meant to be on
+            // counts. Nobody can join it now, and Android never says that its
+            // advert has gone too.
+            post("host ended", () -> {
+                if (sServer == server) {
+                    sAdvertStatus = ADVERT_ENDED;
+                }
+            });
         }
     }
 

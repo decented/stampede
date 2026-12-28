@@ -57,6 +57,9 @@ impl Ble for Radio {
         let _ = self.call("stop advertising");
         self.fake.stop_advertising();
     }
+    fn advertising_ended(&self) -> bool {
+        self.fake.advertising_ended()
+    }
     fn start_scan(&self) -> Result<(), String> {
         self.call("scan")?;
         self.fake.start_scan()
@@ -424,6 +427,129 @@ fn turning_bluetooth_off_takes_a_phone_that_has_only_linked() {
     }
     until(&mut [&mut host], "it is told", |_| matches!(silent.poll(), Some(ClientNetEvent::Disconnected { .. })));
     assert_eq!(waiting(&host), 0);
+}
+
+/// Where a host's phone may be while its room is open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Host {
+    InTheLobby,
+    Racing,
+    Away,
+}
+
+impl Host {
+    /// A phone hosting with Bluetooth on, there.
+    fn go(self, air: &Arc<FakeAir>) -> (Own, Arc<Radio>) {
+        let (mut p, radio) = hosting(host_on_nearby("Hosta"), air);
+        match self {
+            Host::InTheLobby => {}
+            Host::Racing => {
+                p.phone.slot().with(|s| {
+                    let now = s.now_ms();
+                    assert!(s.host.as_mut().unwrap().start_race(now));
+                });
+                until(&mut [&mut p], "the race", |p| p[0].phone.top() == "race");
+            }
+            Host::Away => p.phone.engine.on_background(),
+        }
+        (p, radio)
+    }
+
+    fn step(self, p: &mut Own) {
+        if self == Host::Away { p.phone.engine.background_tick(); } else { p.frame(); }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    fn until(self, p: &mut Own, what: &str, done: impl Fn(&Own) -> bool) {
+        let t = Instant::now();
+        while !done(p) {
+            self.step(p);
+            assert!(t.elapsed() < Duration::from_secs(15 * WAIT_SLACK), "{self:?}, never: {what}");
+        }
+    }
+
+    fn wait(self, p: &mut Own, long: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < long {
+            self.step(p);
+        }
+    }
+}
+
+const PLACES: [Host; 3] = [Host::InTheLobby, Host::Racing, Host::Away];
+
+/// Bluetooth goes off and on again, seen or too quick to be seen, wherever the
+/// host is: the room is on the air again without a tap, as the number it shows.
+#[test]
+fn a_room_is_on_the_air_again_after_the_radio_was_off() {
+    let _turn = lan_cfg();
+    for place in PLACES {
+        let air = FakeAir::new();
+        let (mut p, radio) = place.go(&air);
+        for quick in [false, true] {
+            radio.fake.set_state(BleState::Off);
+            assert_eq!(on_air(&air), 0);
+            if !quick {
+                place.until(&mut p, "the room knows it is off", |p| !door_on(p));
+            }
+            radio.fake.set_state(BleState::Ready);
+            place.until(&mut p, "on the air again", |p| door_on(p) && on_air(&air) == 1);
+            let ear = FakeBle::new(air.clone());
+            ear.start_scan().unwrap();
+            let BluetoothStatus::On { room } = p.phone.slot().with(|s| s.bluetooth()).unwrap() else { panic!("{place:?}") };
+            assert_eq!(ear.seen()[0].advert.room_label(), room, "{place:?}");
+        }
+        assert!(!radio.calls().iter().any(|c| ["permission", "enable"].contains(c)), "{place:?}: asked for nothing");
+    }
+}
+
+/// ...but never once the host has turned it off, or left the room.
+#[test]
+fn a_radio_that_returns_opens_no_door_the_host_has_shut() {
+    let _turn = lan_cfg();
+    // Longer than a door waits before it opens again.
+    let long = Duration::from_millis(2600);
+    for place in PLACES {
+        let air = FakeAir::new();
+        let (mut p, radio) = hosting(host_on_nearby("Hosta"), &air);
+        p.run(30);
+        p.tap("Turn off");
+        p.run(5);
+        match place {
+            Host::InTheLobby => {}
+            Host::Racing => {
+                p.phone.slot().with(|s| {
+                    let now = s.now_ms();
+                    assert!(s.host.as_mut().unwrap().start_race(now));
+                });
+                until(&mut [&mut p], "the race", |p| p[0].phone.top() == "race");
+            }
+            Host::Away => p.phone.engine.on_background(),
+        }
+        radio.fake.set_state(BleState::Off);
+        place.wait(&mut p, Duration::from_millis(50));
+        radio.fake.set_state(BleState::Ready);
+        place.wait(&mut p, long);
+        assert_eq!((door_on(&p), on_air(&air)), (false, 0), "{place:?}: turned off");
+
+        // The radio has just gone and come back, and the host leaves.
+        let (mut p, radio) = place.go(&air);
+        radio.fake.set_state(BleState::Off);
+        radio.fake.set_state(BleState::Ready);
+        p.phone.engine.svc.online.leave();
+        place.wait(&mut p, long);
+        assert_eq!((p.has_session(), on_air(&air)), (false, 0), "{place:?}: left");
+    }
+    // The radio has just gone and come back, and the host turns it off.
+    let air = FakeAir::new();
+    let (mut p, radio) = hosting(host_on_nearby("Hosta"), &air);
+    p.run(30);
+    radio.fake.set_state(BleState::Off);
+    radio.fake.set_state(BleState::Ready);
+    p.tap("Turn off");
+    Host::InTheLobby.wait(&mut p, long);
+    assert_eq!((door_on(&p), on_air(&air)), (false, 0));
+    assert!(p.shows("Bluetooth is off. Turn it on for phones with no Wi-Fi."));
 }
 
 /// A game that can't be reached is said to be so, and the search goes on.

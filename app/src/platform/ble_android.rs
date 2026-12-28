@@ -49,6 +49,7 @@ const ADAPTER_ON: i32 = 2;
 // BtBridge.advertiseStatus() / scanStatus() codes of its own.
 const ADVERT_NO_ADVERTISER: i32 = -100;
 const ADVERT_LISTEN_FAILED: i32 = -101;
+const ADVERT_ENDED: i32 = -102;
 const SCAN_LOCATION_OFF: i32 = -200;
 const SCAN_NO_SCANNER: i32 = -201;
 
@@ -213,6 +214,7 @@ fn advert_error_text(code: i32) -> String {
         -3 => "Already advertising.".into(),
         -5 | ADVERT_NO_ADVERTISER => "This phone can't host Bluetooth games (no BLE advertising).".into(),
         ADVERT_LISTEN_FAILED => "Couldn't start a Bluetooth game. Try switching Bluetooth off and on.".into(),
+        ADVERT_ENDED => "Bluetooth stopped on this phone.".into(),
         c => format!("Bluetooth advertising failed (code {}).", -c),
     }
 }
@@ -407,6 +409,10 @@ impl Ble for AndroidBle {
     fn advertising_error(&self) -> Option<String> {
         let c = call_int("advertiseStatus")?;
         (c < 0).then(|| advert_error_text(c))
+    }
+
+    fn advertising_ended(&self) -> bool {
+        call_int("advertiseStatus") == Some(ADVERT_ENDED)
     }
 
     fn start_scan(&self) -> Result<(), String> {
