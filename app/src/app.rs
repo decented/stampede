@@ -252,7 +252,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.focused = false;
-                self.engine.on_background();
+                self.engine.focus_lost(Instant::now());
             }
             _ => {}
         }
@@ -319,11 +319,13 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
+        // Focus gone only for a moment (the screen turning): go on as if it were here.
+        let blink = self.engine.focus_tick(Instant::now());
         // Android: without a surface or focus the activity is paused (or
         // covered); draw nothing and sleep until an event, as when backgrounded.
         // An online game goes on being driven from here (a bot steers), so the
         // host does not drop us for silence while we are away.
-        if cfg!(target_os = "android") && (self.gfx.is_none() || !self.focused) {
+        if cfg!(target_os = "android") && (self.gfx.is_none() || !(self.focused || blink)) {
             if self.engine.wants_background_tick() {
                 self.engine.background_tick();
             }

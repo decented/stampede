@@ -26,7 +26,7 @@ Frame: `engine.frame` -> `render::encode_frame` = clear to `Screen::clear_color`
 `Screen::paint_scene` (your 3D hook), then egui on top.
 
 Screen-off, suspension and focus loss mute the shared audio immediately from
-`Engine::on_background`, independently of screen hooks and further frames.
+`Engine::focus_lost` or `Engine::on_background`, independently of screen hooks and further frames.
 Foreground focus restores audio at the saved volumes; the race's pause state
 still applies. Surface recreation alone does not unmute an unfocused window.
 
@@ -42,7 +42,7 @@ pub trait Screen {
     fn paint_scene(&mut self, pass: &mut ScenePass);                  // 3D renderer hook (device, queue, encoder, view, size_px, format)
     fn orientation(&self) -> platform::os::Orientation;              // Free by default; Landscape for driving and designer
     fn keep_awake(&self) -> bool;                                     // wake lock while true (a race running)
-    fn on_background(&mut self, ctx: &mut Ctx);                       // app backgrounded / unfocused
+    fn on_background(&mut self, ctx: &mut Ctx);                       // app backgrounded, or unfocused for 300 ms
 }
 pub enum Transition { None, Push(Box<dyn Screen>), Replace(Box<dyn Screen>), Cut(Box<dyn Screen>), Pop, PopTo(&'static str), Quit }
 ```
@@ -211,7 +211,8 @@ takes it off. The free default (no `kit` in the file) is helmet, bare eyes and n
 
 - Surface dropped in `suspended`, rebuilt in `resumed`; the GPU device and
   egui's textures (`TextureMirror`) survive. `Lost`/`Outdated` reconfigure.
-- Unfocused on Android: no drawing, `ControlFlow::Wait`.
+- Unfocused on Android for 300 ms: no drawing, `ControlFlow::Wait`. A shorter loss (the screen
+  turning to landscape) only mutes, so a race does not start paused.
 - One `EventLoop` per process: the loop ends when the activity is destroyed
   and the process exits with it (`platform/lifecycle.rs`).
 - egui's clock is the engine clock (`raw.time`), not egui-winit's.

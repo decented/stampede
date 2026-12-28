@@ -96,6 +96,9 @@ pub struct Engine {
     keep_on: bool,
     orientation: Option<crate::platform::os::Orientation>,
     backgrounded: bool,
+    /// Input focus went away at this time, and that is not yet taken as leaving
+    /// the game (see [`Engine::focus_lost`]).
+    unfocused_since: Option<std::time::Instant>,
     /// The platform's room service (keeps the process in use) is on.
     room_service: bool,
     /// UI pixels per point of the current surface (see `platform::viewport::ui_ppp`).
@@ -106,6 +109,10 @@ pub struct Engine {
     egui_primary: Option<u64>,
     cursor: Pos2,
 }
+
+/// How long the window may be without input focus before that counts as leaving
+/// the game. A OnePlus 8T turning to landscape takes 26 ms.
+const FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 
 impl Engine {
     pub fn new(first: Box<dyn Screen>, profile: Profile, data_dir: PathBuf, opts: Options, platform: Box<dyn Platform>, haptics: Box<dyn Haptics>) -> Engine {
@@ -147,6 +154,7 @@ impl Engine {
             keep_on: false,
             orientation: None,
             backgrounded: false,
+            unfocused_since: None,
             room_service: false,
             ppp: 1.0,
             egui_events: Vec::new(),
@@ -267,9 +275,43 @@ impl Engine {
 
     // ── lifecycle ───────────────────────────────────────────────────────────
 
-    /// The app went to the background or lost focus: tell the screen, drop
-    /// fingers and keys, mute, release the wake lock, save the profile.
+    /// The window lost input focus. Mute, drop fingers and keys and save at
+    /// once, but leave the game running for [`FOCUS_GRACE`]: some phones take
+    /// the focus away for a moment when the screen turns to landscape, which is
+    /// how every race begins. [`Engine::focus_tick`] does the rest if it stays
+    /// away; [`Engine::on_background`] (the app really left) never waits.
+    pub fn focus_lost(&mut self, now: std::time::Instant) {
+        crate::sound::set_suspended(true);
+        if self.backgrounded {
+            return;
+        }
+        self.unfocused_since.get_or_insert(now);
+        self.svc.touches.clear();
+        self.svc.keys.clear();
+        self.egui_primary = None;
+        self.egui_events.clear();
+        self.svc.muted = true;
+        self.svc.profile.save(&self.svc.data_dir);
+    }
+
+    /// Call every loop turn. True while a lost focus may still come back and
+    /// the game goes on; once it has been away too long, the app counts as left.
+    pub fn focus_tick(&mut self, now: std::time::Instant) -> bool {
+        match self.unfocused_since {
+            Some(t) if now.duration_since(t) < FOCUS_GRACE => true,
+            Some(_) => {
+                self.on_background();
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The app went to the background, or was without focus for too long: tell
+    /// the screen, drop fingers and keys, mute, release the wake lock, save the
+    /// profile.
     pub fn on_background(&mut self) {
+        self.unfocused_since = None;
         crate::sound::set_suspended(true);
         if std::mem::replace(&mut self.backgrounded, true) {
             return;
@@ -291,6 +333,7 @@ impl Engine {
 
     /// Back in the foreground: sound on again.
     pub fn on_foreground(&mut self) {
+        self.unfocused_since = None;
         let was_away = std::mem::replace(&mut self.backgrounded, false);
         if let Some(account) = &self.svc.account { account.resume(); }
         self.sync_orientation();
@@ -1101,6 +1144,49 @@ mod orientation_tests {
     use crate::platform::os::{Orientation, RecordingPlatform};
     use crate::haptics::NoHaptics;
     use crate::ui::screens::{self, Transition};
+
+    /// Counts how often it is told that the player left.
+    struct Told(std::rc::Rc<std::cell::Cell<u32>>);
+    impl screens::Screen for Told {
+        fn name(&self) -> &'static str { "told" }
+        fn on_background(&mut self, _ctx: &mut Ctx) { self.0.set(self.0.get() + 1); }
+    }
+
+    #[test]
+    fn a_blink_of_lost_focus_as_the_screen_turns_does_not_pause_the_game() {
+        use std::time::{Duration, Instant};
+        let told = std::rc::Rc::new(std::cell::Cell::new(0));
+        let dir = std::env::temp_dir().join(format!("stampede-focus-{}", std::process::id()));
+        let mut e = Engine::new(Box::new(Told(told.clone())), Profile::default(), dir.clone(),
+            Options { shot: Some("test".into()), ..Default::default() },
+            Box::new(RecordingPlatform::default()), Box::new(NoHaptics::default()));
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        // Focus away for 26 ms: silent meanwhile, and the screen never hears of it.
+        e.focus_lost(t);
+        assert!(e.svc.muted);
+        assert!(e.focus_tick(t + ms(25)), "the game goes on");
+        e.on_foreground();
+        assert!(!e.focus_tick(t + ms(5_000)));
+        assert!(!e.svc.muted);
+        assert_eq!(told.get(), 0, "not paused");
+        // Away for longer: told once, and once only.
+        e.focus_lost(t);
+        assert!(e.focus_tick(t + ms(299)));
+        assert_eq!(told.get(), 0);
+        assert!(!e.focus_tick(t + ms(300)));
+        e.focus_lost(t + ms(400));
+        assert!(!e.focus_tick(t + ms(900)));
+        assert_eq!(told.get(), 1);
+        e.on_foreground();
+        // Really left: at once, without waiting for the focus.
+        e.focus_lost(t);
+        e.on_background();
+        assert_eq!(told.get(), 2);
+        assert!(!e.focus_tick(t + ms(5_000)));
+        assert_eq!(told.get(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn rotation_follows_the_top_screen_through_fades_and_resume() {
