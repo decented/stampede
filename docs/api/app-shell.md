@@ -42,7 +42,7 @@ pub trait Screen {
     fn paint_scene(&mut self, pass: &mut ScenePass);                  // 3D renderer hook (device, queue, encoder, view, size_px, format)
     fn orientation(&self) -> platform::os::Orientation;              // Free by default; Landscape for driving and designer
     fn keep_awake(&self) -> bool;                                     // wake lock while true (a race running)
-    fn on_background(&mut self, ctx: &mut Ctx);                       // app backgrounded, or unfocused for 300 ms
+    fn on_background(&mut self, ctx: &mut Ctx);                       // app backgrounded, or unfocused for about 400 ms
 }
 pub enum Transition { None, Push(Box<dyn Screen>), Replace(Box<dyn Screen>), Cut(Box<dyn Screen>), Pop, PopTo(&'static str), Quit }
 ```
@@ -211,7 +211,7 @@ takes it off. The free default (no `kit` in the file) is helmet, bare eyes and n
 
 - Surface dropped in `suspended`, rebuilt in `resumed`; the GPU device and
   egui's textures (`TextureMirror`) survive. `Lost`/`Outdated` reconfigure.
-- Unfocused on Android for 300 ms: no drawing, `ControlFlow::Wait`. A shorter loss (the screen
+- Unfocused on Android for about 400 ms: no drawing, `ControlFlow::Wait`. A shorter loss (the screen
   turning to landscape) only mutes, so a race does not start paused.
 - One `EventLoop` per process: the loop ends when the activity is destroyed
   and the process exits with it (`platform/lifecycle.rs`).

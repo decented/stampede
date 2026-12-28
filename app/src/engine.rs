@@ -99,8 +99,8 @@ pub struct Engine {
     /// Input focus went away at this time, and that is not yet taken as leaving
     /// the game (see [`Engine::focus_lost`]).
     unfocused_since: Option<std::time::Instant>,
-    /// The grace is over; the next loop turn acts on it.
-    unfocused_late: bool,
+    /// When the grace was first seen to be over (see [`FOCUS_LATE`]).
+    unfocused_late: Option<std::time::Instant>,
     /// The platform's room service (keeps the process in use) is on.
     room_service: bool,
     /// UI pixels per point of the current surface (see `platform::viewport::ui_ppp`).
@@ -115,6 +115,10 @@ pub struct Engine {
 /// How long the window may be without input focus before that counts as leaving
 /// the game. A OnePlus 8T turning to landscape takes 26 ms.
 const FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How much longer, from the first loop turn after [`FOCUS_GRACE`], to read the
+/// events that piled up behind a slow frame.
+const FOCUS_LATE: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl Engine {
     pub fn new(first: Box<dyn Screen>, profile: Profile, data_dir: PathBuf, opts: Options, platform: Box<dyn Platform>, haptics: Box<dyn Haptics>) -> Engine {
@@ -157,7 +161,7 @@ impl Engine {
             orientation: None,
             backgrounded: false,
             unfocused_since: None,
-            unfocused_late: false,
+            unfocused_late: None,
             room_service: false,
             ppp: 1.0,
             egui_events: Vec::new(),
@@ -290,7 +294,7 @@ impl Engine {
         }
         if self.unfocused_since.is_none() {
             self.unfocused_since = Some(now);
-            self.unfocused_late = false;
+            self.unfocused_late = None;
         }
         self.svc.touches.clear();
         self.svc.keys.clear();
@@ -302,12 +306,13 @@ impl Engine {
 
     /// Call every loop turn. True while a lost focus may still come back and
     /// the game goes on; once it has been away too long, the app counts as left.
-    /// That takes one more turn: after a frame that hung (a race loading), the
-    /// news that the focus is back may still be waiting to be read.
+    /// That takes [`FOCUS_LATE`] more: after a frame that hung (a race loading),
+    /// the news that the focus is back may still be waiting behind other events,
+    /// and Android hands over one a turn.
     pub fn focus_tick(&mut self, now: std::time::Instant) -> bool {
         match self.unfocused_since {
             Some(t) if now.duration_since(t) < FOCUS_GRACE => true,
-            Some(_) if !std::mem::replace(&mut self.unfocused_late, true) => true,
+            Some(_) if now.duration_since(*self.unfocused_late.get_or_insert(now)) < FOCUS_LATE => true,
             Some(_) => {
                 self.on_background();
                 false
@@ -1179,19 +1184,24 @@ mod orientation_tests {
         assert!(!e.focus_tick(t + ms(5_000)));
         assert!(!e.svc.muted);
         assert_eq!(told.get(), 0, "not paused");
-        // One frame hangs for a second meanwhile: the focus is back by the next turn.
+        // One frame hangs for a second meanwhile, and the new size is read before
+        // the news that the focus is back.
         e.focus_lost(t);
         assert!(e.focus_tick(t + ms(1_000)));
+        assert!(e.focus_tick(t + ms(1_016)), "still reading events");
+        assert!(e.focus_tick(t + ms(1_033)), "still reading events");
         e.on_foreground();
-        assert!(!e.focus_tick(t + ms(1_016)));
+        assert!(!e.focus_tick(t + ms(1_050)));
         assert_eq!(told.get(), 0, "not paused by a slow frame");
         // Away for longer: told once, and once only.
         e.focus_lost(t);
         assert!(e.focus_tick(t + ms(299)));
         assert_eq!(told.get(), 0);
-        assert!(e.focus_tick(t + ms(300)), "one more turn to read the events");
-        assert!(!e.focus_tick(t + ms(301)));
-        e.focus_lost(t + ms(400));
+        assert!(e.focus_tick(t + ms(300)), "a little longer to read the events");
+        assert!(e.focus_tick(t + ms(399)));
+        assert_eq!(told.get(), 0);
+        assert!(!e.focus_tick(t + ms(400)));
+        e.focus_lost(t + ms(500));
         assert!(!e.focus_tick(t + ms(900)));
         assert_eq!(told.get(), 1);
         e.on_foreground();
