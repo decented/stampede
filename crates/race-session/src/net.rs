@@ -72,11 +72,18 @@ pub fn host_virtual_room(cfg: &NetConfig, id: &Identity, room_name: &str, links:
     // limited) never fill the door against someone who may still be let in.
     let links_max = (crate::proto::MAX_SEATS + crate::host::MAX_PENDING + 4 * MAX_SILENT) as u8;
     let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: links_max };
-    let cfg = NetConfig { lossy_send_queue_bytes: BLUETOOTH_LOSSY_QUEUE, max_room_players: links_max, virtual_door_key: true, withhold_host_attestation: Some(true), ..cfg.clone() }.lan_only();
+    let cfg = bluetooth_door(cfg, links_max);
     let handle = decented_net::host_virtual(&cfg, id, room, links);
     let proof = handle.door_key().map(|door| prove_host(id, &door));
     let waiting = Waiting::new(usize::from(links_max) - usize::from(cfg.host_has_player)).at_most(MAX_SILENT);
     QuicHost { proof, waiting: Some(waiting), ..QuicHost::over_radio(handle) }
+}
+
+/// `cfg` for a Bluetooth door. Fray leaves the approval out of any welcome
+/// signed by a door key; it is withheld here as well, whatever `cfg` says, so
+/// that neither guard rests on the other.
+fn bluetooth_door(cfg: &NetConfig, links_max: u8) -> NetConfig {
+    NetConfig { lossy_send_queue_bytes: BLUETOOTH_LOSSY_QUEUE, max_room_players: links_max, virtual_door_key: true, withhold_host_attestation: Some(true), ..cfg.clone() }.lan_only()
 }
 
 /// A fresh id for a Bluetooth room, shown as "1A2B" to anyone in range.
@@ -1205,6 +1212,13 @@ mod door_key_tests {
 #[cfg(test)]
 mod guest_tests {
     use super::*;
+
+    #[test]
+    fn a_bluetooth_door_keeps_both_guards_on_who_the_host_is() {
+        let asked = NetConfig { withhold_host_attestation: Some(false), virtual_door_key: false, ..net_config(std::env::temp_dir()) };
+        let door = bluetooth_door(&asked, 27);
+        assert_eq!((door.virtual_door_key, door.withhold_host_attestation, door.max_room_players), (true, Some(true), 27));
+    }
 
     /// Going back to a nearby host that cannot show an approval: only the one
     /// this phone was playing with will do, whoever answers at its address.
