@@ -408,7 +408,8 @@ impl Ble for AndroidBle {
 
     fn advertising_error(&self) -> Option<String> {
         let c = call_int("advertiseStatus")?;
-        (c < 0).then(|| advert_error_text(c))
+        // An advert that ended is no failure: `advertising_ended` says so.
+        (c < 0 && c != ADVERT_ENDED).then(|| advert_error_text(c))
     }
 
     fn advertising_ended(&self) -> bool {

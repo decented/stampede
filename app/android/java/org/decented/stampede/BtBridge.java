@@ -463,7 +463,8 @@ public final class BtBridge {
         AdvertiseCallback cb = new AdvertiseCallback() {
             @Override
             public void onStartSuccess(AdvertiseSettings s) {
-                if (sAdvertising == this) {
+                // Not over a failure or an end that came first: this can be late.
+                if (sAdvertising == this && sAdvertStatus == 0) {
                     sAdvertStatus = 1;
                 }
                 Log.i(TAG, "bt: advertising");
