@@ -60,7 +60,9 @@
   BLUETOOTH_ADVERTISE and BLUETOOTH_CONNECT, asked at runtime. API <= 30: the
   legacy BLUETOOTH and BLUETOOTH_ADMIN (install-time) plus ACCESS_FINE_LOCATION
   (runtime; BLE scans need it there). bluetooth_le is optional: phones without
-  it just never show Bluetooth. Bluetooth play needs API 29+ (L2CAP CoC);
+  it just never show Bluetooth. Asking for BLUETOOTH and for location makes
+  Android take bluetooth and location for required features, whatever
+  maxSdkVersion says, so both are declared optional too. Bluetooth play needs API 29+ (L2CAP CoC);
   below that the bridge reports it unsupported and the UI hides it. No
   service is needed for BLE.
 
@@ -102,7 +104,9 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen.multitouch.distinct" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
 
     <application
