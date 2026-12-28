@@ -983,6 +983,8 @@ fn the_simulated_radio_charges_no_less_than_quic_does() {
         assert!(t.elapsed() < WAIT, "never linked");
         std::thread::sleep(Duration::from_millis(3));
     }
+    // As a player does. The door lets go of a phone that says nothing for ten seconds.
+    client.send_reliable(encode(&ToHost::Hello { proto: PROTO_VERSION, name: "Guest".into(), character: 0 }));
     std::thread::sleep(Duration::from_millis(500));
     let (bits, packets) = (air.bits(), air.packets());
     let (mut messages, mut payload, mut heard) = ([0u64; 2], [0u64; 2], 0);
