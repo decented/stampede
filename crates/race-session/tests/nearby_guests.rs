@@ -638,12 +638,18 @@ fn a_silent_phone_is_let_go_in_every_phase() {
             assert!(start.elapsed() < WAIT, "{what}: never set up");
             std::thread::sleep(Duration::from_millis(2));
         }
+        if what == "results" {
+            // A battle's clock always ends it. A race waits for this player, who never steers and may not get round.
+            let mut battle = race_session::BattleSetup::new(race_core::TrackId::ARENAS[0]);
+            battle.rules.time_limit = 30;
+            assert!(host.set_battle(Some(battle)));
+        }
         if what != "lobby" {
             let at = step(&mut host, &mut silent, 1);
             assert!(host.start_race(at), "{what}: the race starts");
         }
         while !there(&host) {
-            // As far as the host catches up in one go: a whole race has to fit in the ten seconds.
+            // As far as the host catches up in one go: the whole battle has to fit in the ten seconds.
             step(&mut host, &mut silent, if what == "results" { 150 } else { 16 });
             assert!(silent.is_in(), "{what}: let go too early (a slow machine fails here)");
         }
