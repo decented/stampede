@@ -39,10 +39,11 @@ impl OnlineKind {
             OnlineKind::Nearby => Icon::Nearby,
         }
     }
-    fn blurb(self) -> &'static str {
+    fn blurb(self, bluetooth: bool) -> &'static str {
         match self {
             OnlineKind::Host => "Open a room, share the six-letter code and fill the empty seats with bots.",
             OnlineKind::Join => "Type a friend's room code and drop straight onto their grid.",
+            OnlineKind::Nearby if bluetooth => "Host or find games on the same Wi-Fi or over Bluetooth. No code and no sign-in.",
             OnlineKind::Nearby => "Host or find games on the same Wi-Fi. No code and no sign-in.",
         }
     }
@@ -204,9 +205,11 @@ impl Screen for MultiplayerScreen {
             let y = body.top() + if has_keeps { 0.0 } else { (body.height() - block_h) / 2.0 - 4.0 };
             // Signed out, the card that works straight away stands out, and the others say why not.
             let signed_out = super::account::needs_sign_in(ctx);
+            let bluetooth = super::bluetooth::available(ctx.radio.as_ref());
             for (i, kind) in [OnlineKind::Host, OnlineKind::Join, OnlineKind::Nearby].into_iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(body.left() + if portrait { 0.0 } else { i as f32 * (w + gap) }, y + if portrait { i as f32 * (card_h + gap) } else { 0.0 }), vec2(w, card_h));
                 let foot = match kind {
+                    OnlineKind::Nearby if bluetooth => "Wi-Fi or Bluetooth, no sign-in",
                     OnlineKind::Nearby => "Same Wi-Fi, no sign-in",
                     _ if signed_out => "Needs My Signet",
                     OnlineKind::Host => "Up to 8 racers",
@@ -218,7 +221,7 @@ impl Screen for MultiplayerScreen {
                     if portrait || has_keeps {
                         mini_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), foot, kind.icon(), hero, tm + i as f32)
                     } else {
-                        big_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), kind.blurb(), foot, kind.icon(), hero, tm + i as f32)
+                        big_card(ui, rect.translate(off), &format!("mp-{i}"), kind.title(), kind.blurb(bluetooth), foot, kind.icon(), hero, tm + i as f32)
                     }
                 });
                 if clicked {

@@ -14,6 +14,8 @@ Options:
   --join CODE         behave as if stampede://join#CODE was opened
   --insets L,T,R,B    pretend the screen has these safe-area insets (points)
   --quit-after SECS   close the window after this long (smoke tests)
+  --fake-ble          pretend this computer has Bluetooth (in memory only: no radio,
+                      and nothing outside this window hears it)
   --dev               enable the developer hooks in a release build (STAMPEDE_AUTOPILOT, _LAPS, _BOTS, _CAM, ...)
 
 Headless screenshot (no window; needs a GPU adapter, Vulkan or GL):
@@ -45,6 +47,8 @@ pub struct Options {
     pub ppp: f32,
     /// Virtual seconds to run before the shot.
     pub t: f32,
+    /// `--fake-ble`: the in-memory Bluetooth radio (`platform::ble_fake`).
+    pub fake_ble: bool,
     /// `--dev`: developer hooks on (always on in debug and DIAG builds).
     pub dev: bool,
 }
@@ -62,6 +66,7 @@ impl Default for Options {
             size: (1600, 720),
             ppp: 1.0,
             t: 1.0,
+            fake_ble: false,
             dev: false,
         }
     }
@@ -87,6 +92,7 @@ impl Options {
             let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value\n\n{USAGE}"));
             match a.as_str() {
                 "-h" | "--help" => return Err(USAGE.to_string()),
+                "--fake-ble" => o.fake_ble = true,
                 "--dev" => o.dev = true,
                 "--screen" => o.screen = Some(val("--screen")?),
                 "--shot" => o.shot = Some(val("--shot")?),
@@ -132,6 +138,7 @@ mod tests {
         assert_eq!(o.size, (2400, 1080));
         assert_eq!(o.t, 2.5);
         assert_eq!(o.insets.left, 48.0);
+        assert!(!o.fake_ble && parse("--fake-ble").unwrap().fake_ble);
         assert_eq!(Options::default().size, (1600, 720));
     }
 

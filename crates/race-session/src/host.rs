@@ -38,10 +38,10 @@ use crate::proto::{
     self, chunk_events, decode, encode, is_wire_event, pack_bits, sanitize_name, BattleNet, BattleSetup, HazNet,
     KeepPass, LobbyPhase, LobbyView,
     LossyToHost, ProjNet, RematchMsg, SeatView, Snapshot, ToClient, ToHost, MAX_LOSSY_LEN,
-    MAX_RELIABLE_LEN, MAX_SEATS, PROTO_VERSION, SNAPSHOT_EVERY_TICKS, SNAP_OVER,
+    ATTESTATION_CHUNK, BLUETOOTH_SNAPSHOT_EVERY_TICKS, MAX_RELIABLE_LEN, MAX_SEATS, PROTO_VERSION, SNAPSHOT_EVERY_TICKS, SNAP_OVER,
 };
 use crate::view::{rank_leavers_last, results_from_world};
-use crate::transport::{HostNetEvent, HostTransport, PeerKey, LOCAL_PEER_BASE};
+use crate::transport::{is_bluetooth_peer, HostNetEvent, HostTransport, PeerKey, LOCAL_PEER_BASE};
 use crate::proto::ResultsView;
 use crate::track_transfer::{SelectedTrack, CHUNK_BYTES};
 use crate::proto::{ToClientMigration, ToHostMigration};
@@ -64,6 +64,17 @@ const WALL_HIT_GAP_MS: u64 = 250;
 const STARVED_MEMORY: u32 = 32;
 /// The edge-detected buttons in `Input::pack`'s byte 2: jump, item, bash.
 const EDGE_BITS: u8 = (1 << 2) | (1 << 4) | (1 << 5);
+/// How long a Bluetooth joiner waits for the host's yes or no.
+pub const PENDING_MS: u64 = 60_000;
+/// Most people waiting for an answer at once; more are turned away.
+pub const MAX_PENDING: usize = 3;
+/// Most players on Bluetooth in one room.
+pub const MAX_BLUETOOTH_PLAYERS: usize = 3;
+/// What a joiner is told when the host says no, says nothing, or cannot be asked.
+pub const HOST_SAID_NO: &str = "The host said no.";
+pub const HOST_NO_ANSWER: &str = "The host didn't answer.";
+pub const TOO_MANY_WAITING: &str = "Too many people are waiting to join.";
+pub const BLUETOOTH_FULL: &str = "This race has all the Bluetooth players it can take.";
 /// Human seat ids are below this; bot seats are `BOT_ID_BASE + racer index`.
 pub const BOT_ID_BASE: u8 = 100;
 
@@ -116,6 +127,17 @@ pub struct HostStats {
     /// Ticks where a seat's input had not arrived (its last input was repeated).
     pub starved_ticks: u64,
     pub ticks: u64,
+}
+
+/// Someone at the Bluetooth door, waiting for the host's yes or no.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJoiner {
+    pub peer: PeerKey,
+    /// The name they typed: draw it through [`proto::shown_name`].
+    pub name: String,
+    pub character: u8,
+    /// The host clock when they asked.
+    pub since: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,6 +292,14 @@ pub struct HostAuthority {
     /// The seats last sent as [`ToClient::NotSignedIn`].
     #[serde(skip)]
     guest_seats: Vec<u8>,
+    /// Bluetooth joiners the host has not answered yet, oldest first. Link
+    /// state, in no checkpoint: a room with any cannot be armed.
+    #[serde(skip)]
+    pending: Vec<PendingJoiner>,
+    /// Whether the transport was last told that the lobby is full. Link
+    /// state, in no checkpoint.
+    #[serde(skip)]
+    told_full: bool,
 }
 
 impl HostAuthority {
@@ -308,6 +338,8 @@ impl HostAuthority {
             lan_token_hold_ms: None,
             own_guest: false,
             guest_seats: Vec::new(),
+            pending: Vec::new(),
+            told_full: false,
         }
     }
 
@@ -465,6 +497,21 @@ impl HostAuthority {
 
     pub fn own_guest(&self) -> bool {
         self.own_guest
+    }
+
+    /// People at the Bluetooth door waiting for a yes or no, oldest first.
+    pub fn pending_joiners(&self) -> &[PendingJoiner] {
+        &self.pending
+    }
+
+    /// Whether a waiting joiner showed a My Signet approval that checks out.
+    pub fn pending_signed_in(&self, peer: PeerKey) -> bool {
+        self.pending.iter().any(|p| p.peer == peer) && !self.transport.guest(peer)
+    }
+
+    /// Seated players who came through the Bluetooth door.
+    pub fn bluetooth_players(&self) -> usize {
+        self.humans.iter().filter(|h| is_bluetooth_peer(h.peer)).count()
     }
 
     /// The seats of the people here who are not signed in.
@@ -658,6 +705,88 @@ impl HostAuthority {
         true
     }
 
+    /// Let a waiting Bluetooth joiner in. `false`: they have gone, the lobby is
+    /// frozen, or there is no longer room (they are told why).
+    pub fn accept_pending(&mut self, peer: PeerKey) -> bool {
+        if self.migration_frozen {
+            return false;
+        }
+        let Some(i) = self.pending.iter().position(|p| p.peer == peer) else { return false };
+        let p = self.pending.remove(i);
+        if let Some(why) = self.no_seat_for(peer) {
+            self.refuse(peer, why);
+            return false;
+        }
+        // Who we are goes out first: the joiner takes nothing else from a host
+        // that has not shown its key.
+        let Some(proof) = self.transport.host_proof(peer) else {
+            log::error!("[host] no proof to show Bluetooth peer {peer}");
+            self.refuse(peer, HOST_NO_ANSWER);
+            return false;
+        };
+        let mut rest = proof.attestation.as_deref().unwrap_or_default();
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(ATTESTATION_CHUNK);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let (piece, tail) = rest.split_at(cut);
+            self.send(peer, &ToClient::HostAttestation(piece.into()));
+            rest = tail;
+        }
+        self.send(peer, &ToClient::HostKey { key: proof.key, sig: proof.sig });
+        self.seat(peer, &p.name, p.character);
+        true
+    }
+
+    /// Turn a waiting Bluetooth joiner away. Not a ban: they may ask again.
+    pub fn decline_pending(&mut self, peer: PeerKey) -> bool {
+        if self.migration_frozen {
+            return false;
+        }
+        let Some(i) = self.pending.iter().position(|p| p.peer == peer) else { return false };
+        self.pending.remove(i);
+        self.refuse(peer, HOST_SAID_NO);
+        true
+    }
+
+    /// Turn everyone waiting away, and whoever has linked and not yet asked
+    /// (the host switched Bluetooth off, or the room is about to be protected).
+    pub fn drop_waiting(&mut self, why: &str) {
+        for peer in self.transport.silent_peers().into_iter().filter(|p| is_bluetooth_peer(*p)) {
+            self.refuse(peer, why);
+        }
+        for p in std::mem::take(&mut self.pending) {
+            self.refuse(p.peer, why);
+        }
+    }
+
+    fn expire_pending(&mut self) {
+        while let Some(i) = self.pending.iter().position(|p| self.now.saturating_sub(p.since) > PENDING_MS) {
+            let p = self.pending.remove(i);
+            self.refuse(p.peer, HOST_NO_ANSWER);
+        }
+    }
+
+    /// Tell a peer why and drop its link (no ban).
+    fn refuse(&mut self, peer: PeerKey, why: &str) {
+        self.send(peer, &ToClient::Closed(why.into()));
+        self.transport.disconnect(peer);
+    }
+
+    /// Why nobody can sit down now, if so.
+    fn no_seat_for(&self, peer: PeerKey) -> Option<&'static str> {
+        if self.phase != HostPhase::Lobby {
+            Some("race in progress")
+        } else if self.humans.len() >= MAX_SEATS {
+            Some("lobby full")
+        } else if is_bluetooth_peer(peer) && self.bluetooth_players() >= MAX_BLUETOOTH_PLAYERS {
+            Some(BLUETOOTH_FULL)
+        } else {
+            None
+        }
+    }
+
     /// Remove a human seat (`SeatView::id`). `false`: no such seat, or the
     /// lobby is frozen.
     pub fn kick(&mut self, seat: u8) -> bool {
@@ -738,10 +867,11 @@ impl HostAuthority {
 
     /// Tell everyone the host is leaving and drop the links.
     pub fn shutdown(&mut self) {
-        let peers: Vec<PeerKey> = self.humans.iter().map(|h| h.peer).collect();
+        let peers: Vec<PeerKey> = self.humans.iter().map(|h| h.peer).chain(self.pending.iter().map(|p| p.peer)).collect();
         for p in peers {
             self.send(p, &ToClient::Closed("host left".into()));
         }
+        self.pending.clear();
         self.transport.shutdown();
         self.humans.clear();
         self.by_peer.clear();
@@ -819,6 +949,7 @@ impl HostAuthority {
 
     pub(crate) fn finish_update(&mut self) {
         let now = self.now;
+        self.expire_pending();
         match self.phase {
             HostPhase::Lobby => {
                 if self.cfg.auto_start && !self.humans.is_empty() && self.can_start() && self.humans.iter().all(|h| h.ready) {
@@ -929,7 +1060,8 @@ impl HostAuthority {
         };
         let now = self.now;
         if let ToHost::Hello { proto, name, character } = msg {
-            if !self.by_peer.contains_key(&peer) {
+            // Once is enough: someone waiting cannot ask again or change their name.
+            if !self.by_peer.contains_key(&peer) && !self.pending.iter().any(|p| p.peer == peer) {
                 self.on_hello(peer, proto, &name, character);
             }
             return;
@@ -1017,16 +1149,24 @@ impl HostAuthority {
             self.transport.disconnect(peer);
             return;
         }
-        if self.phase != HostPhase::Lobby {
-            self.send(peer, &ToClient::Closed("race in progress".into()));
-            self.transport.disconnect(peer);
+        if let Some(why) = self.no_seat_for(peer) {
+            self.refuse(peer, why);
             return;
         }
-        if self.humans.len() >= MAX_SEATS {
-            self.send(peer, &ToClient::Closed("lobby full".into()));
-            self.transport.disconnect(peer);
+        if is_bluetooth_peer(peer) {
+            if self.pending.len() >= MAX_PENDING {
+                self.refuse(peer, TOO_MANY_WAITING);
+                return;
+            }
+            self.pending.push(PendingJoiner { peer, name: sanitize_name(name, "Player"), character, since: self.now });
+            self.send(peer, &ToClient::Waiting);
             return;
         }
+        self.seat(peer, name, character);
+    }
+
+    /// Give a peer a seat. The caller has checked there is one.
+    fn seat(&mut self, peer: PeerKey, name: &str, character: u8) {
         // The next id below BOT_ID_BASE not in use; ids are not reused at once,
         // so a UI keyed on them does not mistake a newcomer for who just left.
         let Some(id) = (0..BOT_ID_BASE)
@@ -1090,6 +1230,7 @@ impl HostAuthority {
     fn on_left(&mut self, peer: PeerKey) {
         self.migration_rx.remove(&peer);
         self.migration_events.retain(|(p, _)| *p != peer);
+        self.pending.retain(|p| p.peer != peer);
         let Some(id) = self.by_peer.remove(&peer) else { return };
         if let Some(i) = self.humans.iter().position(|h| h.id == id) {
             let h = self.humans.remove(i);
@@ -1147,6 +1288,7 @@ impl HostAuthority {
     // ─── Starting a race ────────────────────────────────────────────────
 
     fn begin_race(&mut self) {
+        self.drop_waiting("race in progress");
         let mut racers: Vec<RacerSetup> = Vec::new();
         for (i, h) in self.humans.iter_mut().enumerate() {
             racers.push(RacerSetup { name: h.name.clone(), character: h.character, kind: RacerKind::Human });
@@ -1310,6 +1452,12 @@ impl HostAuthority {
         }
         self.send_snapshots();
         let open = self.phase == HostPhase::Lobby && self.humans.len() < MAX_SEATS;
+        let full = self.phase == HostPhase::Lobby && !open;
+        // Before the door would shut, and only after it has opened again.
+        if full && !self.told_full {
+            self.told_full = true;
+            self.transport.set_lobby_full(true);
+        }
         if self.open != Some(open) {
             self.open = Some(open);
             // In a failed switch's rejoin window the lobby keeps the token
@@ -1324,6 +1472,10 @@ impl HostAuthority {
                 self.lan_token_held_until = None;
                 self.transport.set_open(open);
             }
+        }
+        if self.told_full && !full {
+            self.told_full = false;
+            self.transport.set_lobby_full(false);
         }
     }
 
@@ -1344,6 +1496,8 @@ impl HostAuthority {
         if w.tick == 0 || w.tick / SNAPSHOT_EVERY_TICKS == run.last_snap_tick / SNAPSHOT_EVERY_TICKS {
             return;
         }
+        // Bluetooth links carry half as many (see `MAX_BLUETOOTH_PLAYERS`).
+        let bluetooth_due = w.tick / BLUETOOTH_SNAPSHOT_EVERY_TICKS != run.last_snap_tick / BLUETOOTH_SNAPSHOT_EVERY_TICKS;
         run.last_snap_tick = w.tick;
         let over = w.phase == RacePhase::Finished;
         let nets: Vec<race_core::RacerNet> = w.racers.iter().map(|r| r.to_net()).collect();
@@ -1360,6 +1514,9 @@ impl HostAuthority {
         let mut out: Vec<(PeerKey, Vec<u8>)> = Vec::new();
         for h in &self.humans {
             let Some(r) = h.racer.filter(|&r| r < w.racers.len()) else { continue };
+            if is_bluetooth_peer(h.peer) && !bluetooth_due {
+                continue;
+            }
             let own = w.racers[r].clone();
             let from = own.pos;
             let mut snap = Snapshot {

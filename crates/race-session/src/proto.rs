@@ -30,13 +30,18 @@ pub const MAX_LOSSY_LEN: usize = MAX_RELIABLE_LEN;
 /// 12: cake takes others' good power-ups and stacks them; the Rose and its seller
 /// (`Item` grows, the own racer carries its queue, `PlayState` gains sellers, and
 /// the own racer's effects carry the seller's side, so clients predict its shove).
-pub const PROTO_VERSION: u32 = 12;
+/// 13: Bluetooth play. A joiner may be told to wait for the host's yes, and a
+/// Bluetooth host proves its key only after it (`Waiting`, `HostAttestation`,
+/// `HostKey`); snapshots may come at 15 Hz.
+pub const PROTO_VERSION: u32 = 13;
 /// Most seats in a race (humans and bots).
 pub const MAX_SEATS: usize = 8;
 /// Longest display name, in characters.
 pub const NAME_CHARS: usize = 12;
 /// Sim ticks between snapshots (60 Hz / 2 = 30 Hz).
 pub const SNAPSHOT_EVERY_TICKS: u64 = 2;
+/// ...and to a player on a Bluetooth link (60 Hz / 4 = 15 Hz).
+pub const BLUETOOTH_SNAPSHOT_EVERY_TICKS: u64 = 4;
 /// Inputs sent per `Inputs` datagram (the newest, redundantly).
 pub const INPUTS_PER_PACKET: usize = 5;
 /// Hard cap on a decoded message (alloc guard; real ones are <= 1024).
@@ -131,6 +136,43 @@ pub enum ToClient {
         #[serde(deserialize_with = "bounded_seats")]
         seats: Vec<u8>,
     },
+    /// The host has been asked whether to let you in; say nothing more until
+    /// `Welcome` or `Closed`. Bluetooth joiners only (variant index 13).
+    Waiting,
+    /// A piece of the host's My Signet approval, in order, before `HostKey`.
+    /// Bluetooth only, after the host said yes (variant index 14).
+    HostAttestation(String),
+    /// The host's lasting key and its signature over the door key that signed
+    /// this link's welcome. Bluetooth only, straight before `Welcome` (variant
+    /// index 15). See `net::host_key_digest`.
+    HostKey {
+        key: [u8; 32],
+        #[serde(with = "sig64")]
+        sig: [u8; 64],
+    },
+}
+
+/// Most bytes of an approval in one [`ToClient::HostAttestation`].
+pub const ATTESTATION_CHUNK: usize = 900;
+
+/// serde has no impl for `[u8; 64]`: two halves, the same bytes on the wire.
+mod sig64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        a.copy_from_slice(&v[..32]);
+        b.copy_from_slice(&v[32..]);
+        (a, b).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+        let (a, b) = <([u8; 32], [u8; 32])>::deserialize(d)?;
+        let mut v = [0u8; 64];
+        v[..32].copy_from_slice(&a);
+        v[32..].copy_from_slice(&b);
+        Ok(v)
+    }
 }
 
 fn bounded_seats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
@@ -1212,6 +1254,12 @@ mod tests {
         assert_eq!(encode(&ToClient::Closed(String::new()))[0], 8);
         assert_eq!(encode(&ToClient::KeepPass(KeepPass { host_key: [1; 32], secret: [2; 32] }))[0], 10);
         assert_eq!(encode(&ToClient::Left { racer: 3, finished: false }), vec![11, 3, 0]);
+        assert_eq!(encode(&ToClient::NotSignedIn { seats: vec![] }), [12, 0]);
+        assert_eq!(encode(&ToClient::Waiting), [13]);
+        assert_eq!(encode(&ToClient::HostAttestation("a".into())), [14, 1, b'a']);
+        let key = encode(&ToClient::HostKey { key: [1; 32], sig: [2; 64] });
+        assert_eq!((key[0], key.len()), (15, 97));
+        assert_eq!(decode::<ToClient>(&key), Some(ToClient::HostKey { key: [1; 32], sig: [2; 64] }));
     }
 
     #[test]

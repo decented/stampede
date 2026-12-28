@@ -9,12 +9,12 @@ gameplay; they should not need to touch `platform/`, `app.rs` or `render/`.
 | Module | What |
 |---|---|
 | `lib.rs` | `run_desktop`, `android_main` (logger tag `stampede`, panic hook, one game loop per process), `version_label()` |
-| `cli.rs` | desktop options (`--screen`, `--shot`, `--out`, `--size`, `--ppp`, `--t`, `--insets`, `--join`, `--data-dir`, `--quit-after`) |
+| `cli.rs` | desktop options (`--screen`, `--shot`, `--out`, `--size`, `--ppp`, `--t`, `--insets`, `--join`, `--data-dir`, `--fake-ble`, `--quit-after`) |
 | `app.rs` | winit `ApplicationHandler`: surface create/drop/rebuild, lifecycle, input routing, redraw, frame-time log |
 | `engine.rs` | `Engine::frame(dt, size_px, native_ppp, raw)`: input, router, egui, toast, fade, wake lock. Same code for window and `--shot` |
 | `shot.rs` | headless screenshot mode |
 | `render/` | `Gpu`, `EguiPainter`, `capture` (offscreen + PNG), `perf::FrameStats`, `ScenePass`, `encode_frame` |
-| `platform/` | `lifecycle`, `viewport` (UI scale, `Insets`, `Viewport`), `touch` (`Touches`, `Keys`), `tilt` (motion steering), `os` (`Platform` trait), `data_dir` (`Profile`), `android` (JNI) |
+| `platform/` | `lifecycle`, `viewport` (UI scale, `Insets`, `Viewport`), `touch` (`Touches`, `Keys`), `tilt` (motion steering), `os` (`Platform` trait), `data_dir` (`Profile`), `android` (JNI), `ble` (the `Ble` trait and what goes on the air), `ble_android`, `ble_fake` |
 | `release.rs` | Stampede's values for the release kit (`nostr-release-kit`): `RELEASE_CHANNEL`, `RELEASE_RELAYS`, `RELEASE_PUBKEY_HEX`, `OWN_PACKAGE`, and the `Config` / `CatalogConfig` the engine builds from them (`update_config`, `catalog_config`). The in-app updater is the kit's `Updater` (on `Ctx::updates`): checks one signed kind-30063 release event per launch, downloads and verifies the APK, hands it to Android's installer. The pins are tested there; `tools/release/release.json` (the kit publisher's config, run by `tools/release/publish.sh`) must agree |
 | `games.rs`, `nostr_fetch.rs` | More games: the built-in `CATALOG_ENTRIES` and icons (the kit's `Catalog` is built from them) and the one-shot relay reader (`AppFetcher`, the kit's `ReleaseFetcher`) both features use |
 | `platform/os.rs` | the kit's `ApkInstaller` is a supertrait of `Platform`: desktop has the "cannot" defaults, `RecordingPlatform` wraps the kit's `RecordingInstaller`, Android delegates to the kit's `android::AndroidInstaller` (Java: `dev.forgesworn.release.Updater`, compiled in by `tools/build-apk.sh`) |
@@ -280,7 +280,7 @@ sign-out. `identity_for_online` and `identity_for_nearby` only read.
 
 **Only online play needs a sign-in.** The app opens on Home and never on a
 sign-in page. Racing alone, training, the track designer, settings, and hosting
-or joining on the same Wi-Fi all work signed out. These need My Signet and a
+or joining nearby (the same Wi-Fi, or Bluetooth) all work signed out. These need My Signet and a
 valid approval: Host online, joining by code or link, invites, and Keeps.
 
 - The gate goes by what a screen is about to do. `Screen::needs_online()` is
@@ -293,7 +293,7 @@ valid approval: Host online, joining by code or link, invites, and Keeps.
   constructor of `OnlineSession` uses it, so the gate is not the only check.
   `identity_for_nearby` never refuses: it carries the approval while it is
   valid and nothing otherwise. Only `OnlineSession::host_nearby`,
-  `host_nearby_custom` and `join_nearby` use it, all with a `lan_only` network
+  `host_nearby_custom`, `join_nearby` and `join_bluetooth` use it, all with a `lan_only` network
   config (no relay, no STUN).
 - `Profile.name` is the name the player typed. `Profile::shown_name()` is what
   others see: the persona's name while online play is approved, else the typed
@@ -301,7 +301,7 @@ valid approval: Host online, joining by code or link, invites, and Keeps.
   at the top of the Nearby screen.
 - When an approval ends, a session for which `OnlineSession::needs_approval()`
   is true ends as before (an online room, a join by code or invite, a protected
-  room). A game on the same Wi-Fi goes on, with the player as a guest.
+  room). A nearby game goes on, with the player as a guest.
 - A player who sent an approval and is turned away with `SIGN_IN_TO_JOIN` is
   told to check the date and time on both phones, not to sign in. One who was
   already seated is told that the approval ended.
@@ -315,6 +315,38 @@ that showed this phone no approval is labelled whatever its seat list says
 several, or this phone's own player). No persona and no approval is sent. The
 game's own random network key for that phone is, as for every player. The name proves nothing about who it is.
 "Protect this room" needs everyone signed in and says so.
+
+**Over Bluetooth the host lets each person in.** The code is
+`online/bluetooth.rs` (the session), `ui/screens/bluetooth.rs` (the strip and the
+question), `platform/ble*.rs` and, in Java, `BtBridge` and `Framing`.
+
+- The room is an ordinary room with a second door (`race_session::HostLink`). Any
+  hosted room can have it, an online one too.
+- Off until the host turns it on in the lobby (`Profile::bluetooth_host`). Nearby
+  scans only once the player taps Look (`Profile::bluetooth_look`), only while it is
+  open, and never while connecting. A remembered choice is used only when the radio
+  is ready: `request_permission` and `request_enable` are called from a tap alone.
+- The room keeps the door as the host wants it (`OnlineSession::keep_bluetooth`, seen
+  to in every `pump`: in the lobby, in a race and in the background). When the phone's
+  Bluetooth goes off the door closes, and it opens again by itself when Bluetooth is back,
+  also when it was gone too briefly to be seen (`Ble::advertising_ended`). A radio that
+  keeps stopping is left alone after a few tries, and the lobby says so. Turning
+  Bluetooth off or leaving the room ends all of this.
+- What goes on the air is the service UUID, Stampede's own, and a random room id
+  made each time Bluetooth is turned on. See "The Bluetooth door" in
+  [race-session.md](race-session.md) for what a joiner learns and when.
+- Whoever asks appears on a card in the lobby, first come first. A card takes no
+  answer for its first half second, so a tap meant for one person can't let in the next.
+- The door does not open while "Protect this room" is on screen, and it is shut and locked from the moment a
+  backup is chosen until the room is ordinary again.
+- `Ctx::radio` is the radio. A device that can't do it (desktop, Android 9 or older,
+  no LE advertising) reports `BleState::Unsupported`, and no screen mentions Bluetooth.
+- `--fake-ble` gives a desktop build an in-memory radio. It reaches only the same
+  process, so it is for looking at the screens; two phones are played by the tests in
+  `online/tests/bluetooth.rs`.
+- Leaving a room closes both doors. `Router` never stays on a screen of a room that has
+  gone: if a `Pop` would leave only such a screen it goes Home, and a `PopTo` goes to
+  Multiplayer.
 
 `QuicHost` checks peer admission and expiry; `QuicClient` checks its host
 before reporting a connection (see "Who may join" in

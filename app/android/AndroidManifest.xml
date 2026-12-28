@@ -3,9 +3,11 @@
   Stampede Android manifest (SPEC 1, 12, 13). Built by tools/build-apk.sh with
   aapt2 and d8: no Gradle. Ported from Twang Thang's.
 
-  hasCode="true"           One small Java class (app/android/java):
+  hasCode="true"           Small Java classes (app/android/java):
                            .StampedeActivity extends NativeActivity to keep
-                           onNewIntent's intent. The game is libstampede.so,
+                           onNewIntent's intent and forward Bluetooth permission
+                           results, and the Bluetooth bridge BtBridge/Framing.
+                           The game is libstampede.so,
                            loaded by NativeActivity, which calls `android_main`.
                            Every OS service is a JNI call from Rust
                            (app/src/platform/android.rs).
@@ -53,6 +55,17 @@
   Open, and to open it) unless it asks for it here. Keep it in step with
   app/src/games.rs CATALOG_ENTRIES.
 
+  Bluetooth games (off-grid; BtBridge.java + app/src/platform/ble_android.rs):
+  API 31+: BLUETOOTH_SCAN (neverForLocation: we never derive location),
+  BLUETOOTH_ADVERTISE and BLUETOOTH_CONNECT, asked at runtime. API <= 30: the
+  legacy BLUETOOTH and BLUETOOTH_ADMIN (install-time) plus ACCESS_FINE_LOCATION
+  (runtime; BLE scans need it there). bluetooth_le is optional: phones without
+  it just never show Bluetooth. Asking for BLUETOOTH and for location makes
+  Android take bluetooth and location for required features, whatever
+  maxSdkVersion says, so both are declared optional too. Bluetooth play needs API 29+ (L2CAP CoC);
+  below that the bridge reports it unsupported and the UI hides it. No
+  service is needed for BLE.
+
   RoomService              A silent foreground service that runs only while the
                            player is in an online room, so Android keeps the
                            network up when the player leaves the app for more than
@@ -75,6 +88,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <queries>
         <package android:name="org.decented.twangthang" />
@@ -85,6 +104,9 @@
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen.multitouch.distinct" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
 
     <application

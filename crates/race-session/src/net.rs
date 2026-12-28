@@ -26,8 +26,10 @@ use decented_net::{
 };
 
 use crate::proto::{decode, encode, shown_name, ToClient, ToHost};
-use crate::waiting::{LetGo, Waiting, HELLO};
-use crate::transport::{ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostTransport, LinkPath, LinkStats, PeerKey};
+use crate::transport::{
+    ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostProof, HostTransport, LinkPath, LinkStats, PeerKey,
+};
+use crate::waiting::{LetGo, Waiting, HELLO, MAX_SILENT};
 
 /// The app tag that namespaces Stampede's room codes, QUIC ALPN and LAN beacon.
 pub const APP_TAG: &str = "stampede";
@@ -59,9 +61,66 @@ pub fn host_room(cfg: &NetConfig, id: &Identity, room_name: &str) -> QuicHost {
 /// listener is known to be virtual because it was made here, so everyone who
 /// reaches it is nearby. As for any room, guests are let in only after
 /// [`QuicHost::set_nearby_guests`].
+///
+/// Anyone in radio range gets this host's welcome before the player has said
+/// yes to them, so the welcome gives nothing away: it is signed by a door key
+/// made for this opening, carries no approval, and names the room `room_name`,
+/// which must be the radio id and never the host's name. The lasting key and
+/// the approval follow in a [`HostProof`] once the joiner is let in.
 pub fn host_virtual_room(cfg: &NetConfig, id: &Identity, room_name: &str, links: decented_net::VirtualLinkReceiver) -> QuicHost {
-    let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: crate::proto::MAX_SEATS as u8 };
-    QuicHost { virtual_host: true, waiting: Some(Waiting::new(places(cfg))), says_full: cfg.host_has_player, ..QuicHost::new(decented_net::host_virtual(cfg, id, room, links)) }
+    // More links than seats: silent and waiting peers (both are
+    // limited) never fill the door against someone who may still be let in.
+    let links_max = (crate::proto::MAX_SEATS + crate::host::MAX_PENDING + 4 * MAX_SILENT) as u8;
+    let room = RoomInfo { name: room_name.chars().take(24).collect(), max_players: links_max };
+    let cfg = bluetooth_door(cfg, links_max);
+    let handle = decented_net::host_virtual(&cfg, id, room, links);
+    let proof = handle.door_key().map(|door| prove_host(id, &door));
+    let waiting = Waiting::new(usize::from(links_max) - usize::from(cfg.host_has_player)).at_most(MAX_SILENT);
+    QuicHost { proof, waiting: Some(waiting), ..QuicHost::over_radio(handle) }
+}
+
+/// `cfg` for a Bluetooth door. Fray leaves the approval out of any welcome
+/// signed by a door key; it is withheld here as well, whatever `cfg` says, so
+/// that neither guard rests on the other.
+fn bluetooth_door(cfg: &NetConfig, links_max: u8) -> NetConfig {
+    NetConfig { lossy_send_queue_bytes: BLUETOOTH_LOSSY_QUEUE, max_room_players: links_max, virtual_door_key: true, withhold_host_attestation: Some(true), ..cfg.clone() }.lan_only()
+}
+
+/// A fresh id for a Bluetooth room, shown as "1A2B" to anyone in range.
+pub fn random_room_id() -> [u8; 4] {
+    let mut id = [0u8; 4];
+    let _ = getrandom::fill(&mut id);
+    id
+}
+
+/// Lossy bytes held for a Bluetooth peer: one full snapshot, two small ones. On a slow link an old
+/// one waiting only delays the new one behind it.
+const BLUETOOTH_LOSSY_QUEUE: usize = 2048;
+
+/// Domain separator of a host's signature over its Bluetooth door key.
+const HOST_KEY_DOMAIN: &[u8] = b"stampede-host-key-v1";
+
+/// What a host's lasting key signs to say that `door`, the key that signed a
+/// Bluetooth welcome, is its own: `SHA-256(domain, door, key)`.
+pub fn host_key_digest(door: &[u8; 32], key: &[u8; 32]) -> [u8; 32] {
+    use nostr::hashes::{sha256, Hash, HashEngine};
+    let mut engine = sha256::Hash::engine();
+    engine.input(HOST_KEY_DOMAIN);
+    engine.input(door);
+    engine.input(key);
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn prove_host(id: &Identity, door: &[u8; 32]) -> HostProof {
+    let key = id.pubkey().to_bytes();
+    let sig = id.keys().sign_schnorr(host_key_digest(door, &key));
+    HostProof { key, sig: sig.to_bytes(), attestation: id.attestation().map(str::to_string) }
+}
+
+fn proves_host(door: &[u8; 32], key: &[u8; 32], sig: &[u8; 64]) -> bool {
+    use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
+    let (Ok(key_point), Ok(sig)) = (XOnlyPublicKey::from_slice(key), Signature::from_slice(sig)) else { return false };
+    nostr::SECP256K1.verify_schnorr(&sig, &Message::from_digest(host_key_digest(door, key)), &key_point).is_ok()
 }
 
 /// How many connections a room takes: the host's own player needs none.
@@ -82,9 +141,14 @@ pub fn join_nearby(cfg: &NetConfig, id: &Identity, room: &LanRoom) -> QuicClient
 }
 
 /// Join a host over a virtual link (Bluetooth) this phone opened. As
-/// [`join_nearby`], the host may be a guest.
+/// [`join_nearby`], the host may be a guest. Until it lets us in the host is a
+/// stranger: see [`BluetoothDoor`].
 pub fn join_virtual(cfg: &NetConfig, id: &Identity, link: decented_net::VirtualLink) -> QuicClient {
-    QuicClient { nearby: true, ..QuicClient::new(decented_net::join_virtual(&cfg.clone().lan_only(), id, link)) }
+    QuicClient {
+        nearby: true,
+        door: Some(BluetoothDoor::default()),
+        ..QuicClient::new(decented_net::join_virtual(&NetConfig { lossy_send_queue_bytes: BLUETOOTH_LOSSY_QUEUE, ..cfg.clone() }.lan_only(), id, link))
+    }
 }
 
 /// Go back to a nearby host this phone was already playing with, at the same
@@ -167,6 +231,8 @@ pub struct QuicHost {
     nearby_guests: bool,
     /// Set only by [`host_virtual_room`]: never inferred from a peer's path.
     virtual_host: bool,
+    /// What a [`host_virtual_room`] shows the people it lets in.
+    proof: Option<HostProof>,
     /// Peers that have not said hello yet, and the clock on them. Only for a
     /// room players walk into: a listener bound to one armed session has none.
     waiting: Option<Waiting>,
@@ -202,10 +268,22 @@ impl QuicHost {
             guests: Default::default(),
             nearby_guests: false,
             virtual_host: false,
+            proof: None,
             waiting: None,
             close_later: false,
             says_full: false,
         }
+    }
+
+    /// As [`Self::new`], for a listener made by `decented_net::host_virtual`:
+    /// it has no socket, so everyone who reaches it came over a radio link.
+    pub fn over_radio(handle: HostHandle) -> Self {
+        QuicHost { virtual_host: true, ..QuicHost::new(handle) }
+    }
+
+    /// Is this a [`Self::over_radio`] listener? Never worked out from a peer's claim.
+    pub fn is_radio(&self) -> bool {
+        self.virtual_host
     }
 
     /// Let people nearby in without a My Signet approval, as guests: those who
@@ -309,6 +387,7 @@ impl QuicHost {
                 guests: Default::default(),
                 nearby_guests: false,
                 virtual_host: false,
+                proof: None,
                 waiting: None,
                 close_later: false,
                 says_full: false,
@@ -388,8 +467,12 @@ impl HostTransport for QuicHost {
                         PathKind::Lan => LinkPath::Lan,
                         PathKind::Direct => LinkPath::Direct,
                         PathKind::Relayed => LinkPath::Relayed,
-                        PathKind::Virtual => LinkPath::Bluetooth,
+                        PathKind::Virtual => LinkPath::Lan,
                     };
+                    // The path is the joiner's word. What kind of door this is
+                    // is not: a "virtual" peer of a network listener is on the
+                    // network, and everyone at a virtual host is on Bluetooth.
+                    let path = if self.virtual_host { LinkPath::Bluetooth } else { path };
                     if let (Some(gate), Some(info)) = (self.gate.as_mut(), info.as_ref()) {
                         let join = JoinInfo { peer: peer.0, admitted_by, persona: info.persona.to_bytes(), path };
                         if let Err(why) = gate(&join) {
@@ -495,12 +578,38 @@ impl HostTransport for QuicHost {
         self.is_guest(peer)
     }
 
+    fn silent_peers(&self) -> Vec<PeerKey> {
+        self.waiting.as_ref().map_or_else(Vec::new, Waiting::silent)
+    }
+
+    fn host_proof(&self, peer: PeerKey) -> Option<HostProof> {
+        self.proof.clone().filter(|_| self.seated(peer))
+    }
+
     fn shutdown(&mut self) {
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }
     }
 }
+
+/// A Bluetooth join, seen from the joiner. The link's welcome proves a one-time
+/// door key and nothing else. Who the host is comes after it says yes, in
+/// `HostAttestation` pieces and one `HostKey` that ties its lasting key to the
+/// door key. Until that checks out, the host may only ask us to wait or turn
+/// us away: nothing else it sends gets past [`QuicClient::poll`].
+#[derive(Default)]
+struct BluetoothDoor {
+    /// The key that signed the welcome.
+    welcome: Option<[u8; 32]>,
+    room: String,
+    attestation: String,
+    /// The host's lasting key, once proved.
+    key: Option<[u8; 32]>,
+}
+
+/// A Bluetooth host that let us in without showing which phone it is.
+pub const HOST_NOT_PROVED: &str = "The host couldn't show it is who it says.";
 
 /// A join (by code or LAN) as a [`ClientTransport`].
 pub struct QuicClient {
@@ -517,6 +626,8 @@ pub struct QuicClient {
     nearby: bool,
     /// The one key a host without an approval may have (a nearby rejoin).
     guest_host_key: Option<[u8; 32]>,
+    /// Set by [`join_virtual`] alone: this link's welcome names no host.
+    door: Option<BluetoothDoor>,
 }
 
 impl QuicClient {
@@ -529,6 +640,7 @@ impl QuicClient {
             invite: false,
             nearby: false,
             guest_host_key: None,
+            door: None,
         }
     }
 
@@ -555,6 +667,9 @@ impl QuicClient {
         if self.allowed_until.is_none_or(|until| until <= unix_now()) {
             return Err(Error::Unauthorized);
         }
+        if self.door.is_some() {
+            return Err(Error::Unauthorized); // A Bluetooth link never arms.
+        }
         let handle = self.handle.as_ref().ok_or(Error::Closed)?;
         Ok((handle.runtime_key(), handle.host_key().ok_or(Error::Unauthorized)?))
     }
@@ -564,6 +679,43 @@ impl QuicClient {
         self.migration_keys()?;
         self.handle.as_ref().ok_or(decented_net::migration::Error::Closed)?
             .migration_channel(policy).map_err(|_| decented_net::migration::Error::Unauthorized)
+    }
+
+    /// A reliable message from a Bluetooth host that has not proved itself.
+    /// `Ok(None)`: taken in, nothing for the session.
+    fn from_unproved_host(&mut self, bytes: Vec<u8>) -> Result<Option<ClientNetEvent>, ()> {
+        let Some(door) = self.door.as_mut() else { return Ok(Some(ClientNetEvent::Reliable(bytes))) };
+        if bytes.len() > crate::proto::MAX_RELIABLE_LEN {
+            return Ok(None);
+        }
+        match crate::proto::decode::<ToClient>(&bytes) {
+            Some(ToClient::Waiting | ToClient::Closed(_)) => Ok(Some(ClientNetEvent::Reliable(bytes))),
+            Some(ToClient::HostAttestation(piece)) => {
+                if door.attestation.len() + piece.len() > MAX_ATTESTATION {
+                    return Err(());
+                }
+                door.attestation.push_str(&piece);
+                Ok(None)
+            }
+            Some(ToClient::HostKey { key, sig }) => {
+                let welcome = door.welcome.ok_or(())?;
+                let pubkey = decented_net::PublicKey::from_slice(&key).map_err(|_| ())?;
+                if !proves_host(&welcome, &key, &sig) {
+                    return Err(());
+                }
+                // An approval that does not check out counts as none, as for a
+                // host on the Wi-Fi: this phone dialled it, so it may be a guest.
+                let attestation = std::mem::take(&mut door.attestation);
+                let approved = (!attestation.is_empty()).then_some(attestation.as_str());
+                self.allowed_until = check_persona(approved, &nostr::PublicKey::from_byte_array(key), unix_now()).ok();
+                door.key = Some(key);
+                Ok(Some(ClientNetEvent::HostProven {
+                    host: HostIdentity { name: door.room.clone(), pubkey: pubkey.to_hex(), npub: decented_net::npub_of(&pubkey) },
+                }))
+            }
+            Some(ToClient::Welcome { .. }) => Err(()),
+            _ => Ok(None),
+        }
     }
 
     fn reject(&mut self) {
@@ -844,12 +996,34 @@ impl ClientTransport for QuicClient {
             log::info!("[net] the nearby host's approval ended; it plays on as a guest");
             self.allowed_until = None;
         }
-        let h = self.handle.as_ref()?;
         if self.allowed_until.is_some_and(|until| until <= unix_now()) {
             self.reject();
             return Some(ClientNetEvent::Disconnected { host_left: false, reason: "The host's My Signet approval expired.".into() });
         }
-        Some(match h.poll()? {
+        // Looped, not recursive: a host may send any number of messages we skip.
+        let event = loop { match self.handle.as_ref()?.poll()? {
+            ClientEvent::Connected { host_name, host_pubkey, .. } if self.door.is_some() => {
+                let door = self.door.get_or_insert_default();
+                door.welcome = Some(host_pubkey.to_bytes());
+                door.room = host_name;
+                self.path = Some(LinkPath::Bluetooth);
+                return Some(ClientNetEvent::Connected { host: None });
+            }
+            ClientEvent::Reliable(b) if self.door.as_ref().is_some_and(|d| d.key.is_none()) => {
+                match self.from_unproved_host(b.to_vec()) {
+                    Ok(Some(event)) => return Some(event),
+                    Ok(None) => {}
+                    Err(()) => {
+                        log::warn!("[net] the Bluetooth host did not prove its key");
+                        self.reject();
+                        return Some(ClientNetEvent::Failed(HOST_NOT_PROVED.into()));
+                    }
+                }
+            }
+            ClientEvent::Lossy(_) if self.door.as_ref().is_some_and(|d| d.key.is_none()) => {}
+            event => break event,
+        } };
+        Some(match event {
             ClientEvent::Progress { stage } => ClientNetEvent::Progress(stage_text(stage).into()),
             ClientEvent::Connected { path, host_name, host_pubkey, attestation, .. } => {
                 self.path = Some(match path {
@@ -939,6 +1113,9 @@ impl ClientTransport for QuicClient {
     }
 }
 
+/// The longest approval Fray itself carries.
+const MAX_ATTESTATION: usize = 2048;
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_secs()).unwrap_or(0)
 }
@@ -1015,8 +1192,33 @@ mod persona_tests {
 }
 
 #[cfg(test)]
+mod door_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_host_key_is_proved_only_for_the_door_it_signed() {
+        let id = Identity::ephemeral();
+        let (door, other) = ([3; 32], [4; 32]);
+        let proof = prove_host(&id, &door);
+        assert_eq!((proof.key, &proof.attestation), (id.pubkey().to_bytes(), &None));
+        assert!(proves_host(&door, &proof.key, &proof.sig));
+        assert!(!proves_host(&other, &proof.key, &proof.sig), "another opening, or a replay");
+        assert!(!proves_host(&door, &Identity::ephemeral().pubkey().to_bytes(), &proof.sig), "another host's key");
+        assert!(!proves_host(&door, &proof.key, &[0; 64]));
+        assert!(!proves_host(&door, &[0xff; 32], &proof.sig), "not a key at all");
+    }
+}
+
+#[cfg(test)]
 mod guest_tests {
     use super::*;
+
+    #[test]
+    fn a_bluetooth_door_keeps_both_guards_on_who_the_host_is() {
+        let asked = NetConfig { withhold_host_attestation: Some(false), virtual_door_key: false, ..net_config(std::env::temp_dir()) };
+        let door = bluetooth_door(&asked, 27);
+        assert_eq!((door.virtual_door_key, door.withhold_host_attestation, door.max_room_players), (true, Some(true), 27));
+    }
 
     /// Going back to a nearby host that cannot show an approval: only the one
     /// this phone was playing with will do, whoever answers at its address.

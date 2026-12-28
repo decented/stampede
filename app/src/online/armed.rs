@@ -580,6 +580,7 @@ impl OnlineSession {
         self.mstate = arming_state(arming.state(), false);
         if !arming.state().is_finished() {
             self.role = Role::HostArming(Box::new(arming));
+            self.lock_bluetooth_while_armed();
         }
     }
 

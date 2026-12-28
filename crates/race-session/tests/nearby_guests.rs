@@ -438,10 +438,11 @@ fn guest_marks_are_in_no_checkpoint() {
     assert!(!restored.own_guest());
 }
 
-/// An older app drops the new message and keeps everything around it.
+/// An older app drops the new message and keeps everything around it, so it
+/// needed no version bump (13 is Bluetooth's).
 #[test]
 fn the_new_message_needs_no_version_bump() {
-    assert_eq!(PROTO_VERSION, 12);
+    assert_eq!(PROTO_VERSION, 13);
     let bytes = encode(&ToClient::NotSignedIn { seats: vec![0, 3] });
     assert_eq!(bytes[0], 12, "appended last");
     let too_many = encode(&ToClient::NotSignedIn { seats: vec![1; 9] });
@@ -728,9 +729,10 @@ fn a_room_with_a_silent_phone_has_the_same_checkpoint_bytes() {
     }
     let bytes = |h: &HostAuthority| migration::checkpoint(h).unwrap().1;
     assert_eq!(bytes(&host), bytes(&plain));
-    // The size and sum this lobby had before guests existed.
+    // The size this lobby had before guests existed, and its sum but for the
+    // protocol version it carries (0x088f1b902483db92 at 12).
     let sum = bytes(&host).iter().fold(0xcbf29ce484222325u64, |a, x| (a ^ *x as u64).wrapping_mul(0x100000001b3));
-    assert_eq!((bytes(&host).len(), sum), (235, 0x088f1b902483db92));
+    assert_eq!((bytes(&host).len(), sum), (235, 0x94d8f93a3ac9d5c9));
 }
 
 // ─── an approval that ends while the room arms a backup ─────────────────────

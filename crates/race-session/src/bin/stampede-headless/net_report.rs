@@ -275,7 +275,7 @@ fn play(link: QuicClient, seconds: f64) -> Result<serde_json::Value, String> {
             first_snapshot_ms = Some(now);
         }
         match client.phase() {
-            ClientPhase::Connecting(_) => {
+            ClientPhase::Connecting(_) | ClientPhase::Waiting => {
                 if begin.elapsed() > JOIN_LIMIT {
                     client.leave();
                     return Err("Could not join the room in time".into());

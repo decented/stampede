@@ -13,8 +13,8 @@ use crate::ui::widgets::BUTTON_RECTS;
 use egui::{Pos2, Rect};
 
 /// A phone with a real account of its own, starting on `first`.
-struct Own {
-    phone: Phone,
+pub(super) struct Own {
+    pub(super) phone: Phone,
     size: (u32, u32),
     ppp: f32,
 }
@@ -28,7 +28,7 @@ fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
 }
 
 impl Own {
-    fn new(name: &str, first: Box<dyn Screen>) -> Own {
+    pub(super) fn new(name: &str, first: Box<dyn Screen>) -> Own {
         let mut phone = Phone::new(name);
         let dir = phone.engine.svc.data_dir.clone();
         phone.engine.router = crate::ui::screens::Router::new(first);
@@ -37,28 +37,28 @@ impl Own {
         Own { phone, size: SIZE, ppp: PPP }
     }
 
-    fn signed_in(name: &str, persona: &str, first: Box<dyn Screen>) -> Own {
+    pub(super) fn signed_in(name: &str, persona: &str, first: Box<dyn Screen>) -> Own {
         let mut own = Own::new(name, first);
         own.phone.engine.svc.account = Some(account::tests::approved_account(&own.dir(), persona));
         own
     }
 
-    fn dir(&self) -> std::path::PathBuf {
+    pub(super) fn dir(&self) -> std::path::PathBuf {
         self.phone.engine.svc.data_dir.clone()
     }
 
-    fn frame(&mut self) -> crate::engine::FrameOut {
+    pub(super) fn frame(&mut self) -> crate::engine::FrameOut {
         self.phone.engine.frame(1.0 / 60.0, self.size, self.ppp, egui::RawInput::default())
     }
 
-    fn run(&mut self, n: usize) {
+    pub(super) fn run(&mut self, n: usize) {
         for _ in 0..n {
             self.frame();
         }
     }
 
     /// The text on screen and where it is.
-    fn seen(&mut self) -> Vec<(String, Rect)> {
+    pub(super) fn seen(&mut self) -> Vec<(String, Rect)> {
         let out = self.frame();
         let mut v = Vec::new();
         for cs in &out.egui.shapes {
@@ -67,12 +67,12 @@ impl Own {
         v
     }
 
-    fn shows(&mut self, text: &str) -> bool {
+    pub(super) fn shows(&mut self, text: &str) -> bool {
         self.seen().iter().any(|(t, _)| t == text)
     }
 
     /// Tap the thing labelled `label`, then let any fade finish.
-    fn tap(&mut self, label: &str) {
+    pub(super) fn tap(&mut self, label: &str) {
         let seen = self.seen();
         let Some((_, r)) = seen.iter().find(|(t, _)| t == label) else {
             panic!("no {label:?} on {}: {:?}", self.phone.top(), seen.iter().map(|(t, _)| t).collect::<Vec<_>>());
@@ -85,13 +85,13 @@ impl Own {
         self.run(60);
     }
 
-    fn has_session(&self) -> bool {
+    pub(super) fn has_session(&self) -> bool {
         self.phone.engine.svc.online.is_some()
     }
 }
 
 /// The first lobby this phone hosts, once its room is open: how to list it.
-fn listed(host: &mut Own) -> LanRoom {
+pub(super) fn listed(host: &mut Own) -> LanRoom {
     let t = Instant::now();
     while !host.phone.slot().with(|s| s.room_ready() && s.me().lobby().is_some()).unwrap_or(false) {
         host.frame();
@@ -103,7 +103,7 @@ fn listed(host: &mut Own) -> LanRoom {
 }
 
 /// Join `room` as this phone's Nearby list does, and be seated.
-fn join(host: &mut Own, guest: &mut Own, room: &LanRoom, humans: usize) {
+pub(super) fn join(host: &mut Own, guest: &mut Own, room: &LanRoom, humans: usize) {
     let (dir, name) = (guest.dir(), guest.phone.engine.svc.profile.shown_name().to_string());
     let s = OnlineSession::join_nearby(&dir, room, &name, 1).expect("nearby needs no sign-in");
     guest.phone.engine.apply(Transition::Push(Box::new(JoinScreen::connecting(s, &room.name))));
@@ -504,7 +504,7 @@ fn signed_out_screens_fit_phones_320_to_412_wide() {
     use crate::ui::screens::{account::AccountScreen, settings::SettingsScreen};
     let _turn = lan_cfg();
     let mut errors = Vec::new();
-    let screens: [(&str, fn() -> Box<dyn Screen>); 8] = [
+    let screens: [(&str, fn() -> Box<dyn Screen>); 13] = [
         ("multiplayer", || Box::new(MultiplayerScreen::new())),
         ("keeps", || Box::new(MultiplayerScreen::keeps_sample())),
         ("nearby", || Box::new(NearbyScreen::sample())),
@@ -513,6 +513,11 @@ fn signed_out_screens_fit_phones_320_to_412_wide() {
         ("sign in", || Box::new(AccountScreen::manage())),
         ("settings", || Box::new(SettingsScreen::new())),
         ("lobby", || Box::new(LobbyScreen::lobby_sample())),
+        ("nearby bluetooth", || Box::new(NearbyScreen::bluetooth_sample())),
+        ("nearby bluetooth permission", || Box::new(NearbyScreen::bluetooth_permission_sample())),
+        ("lobby bluetooth", || Box::new(LobbyScreen::bluetooth_sample())),
+        ("lobby bluetooth asking", || Box::new(LobbyScreen::bluetooth_asking_sample())),
+        ("join asking", || Box::new(JoinScreen::asking_sample())),
     ];
     for (name, make) in screens {
         for (w, h) in PHONES {

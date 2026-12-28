@@ -1,13 +1,18 @@
 //! The multiplayer lobby: eight seats (people and bots), your ostrich, Ready,
 //! and for the host the room code (Copy / Share link), the room's reachability
 //! and the race settings. The same screen serves the host and the guests.
+//!
+//! The host turns the room's Bluetooth on and off here, and answers for each
+//! person who asks to join by it.
 
+use super::bluetooth::{self, Asking, Do, ASK_H, STRIP_H};
 use super::common;
 use super::garage::GarageScreen;
 use super::migration;
 use super::tracks;
 use super::{Ctx, Screen, Transition};
 use crate::online::{self, MigrationState, OnlineSession};
+use crate::platform::ble::BleState;
 use crate::ui::art::{self, from_f3, rgba};
 use crate::ui::icons::{self, Icon};
 use crate::ui::widgets::{self, Btn, Seg, S2, S3};
@@ -15,7 +20,7 @@ use crate::ui::{feedback, theme};
 use egui::{pos2, vec2, Align2, Color32, Painter, Rect};
 use race_core::{BotLevel, Character, CustomTrack, Input, TrackId};
 use race_session::BattleSetup;
-use race_session::{ClientPhase, SeatView};
+use race_session::{BluetoothStatus, ClientPhase, PeerKey, SeatView};
 
 pub struct LobbyScreen {
     /// A session this screen puts in the app's slot on its first frame
@@ -56,6 +61,10 @@ pub struct LobbyScreen {
     sample_downloading: bool,
     /// Screenshots: a guest of the Keep with this key (a real session proves it by its link).
     sample_keep: Option<[u8; 32]>,
+    /// The joiner the card asks about, and how long it has.
+    asking: Option<(PeerKey, f32)>,
+    /// Screenshots: Bluetooth on, and perhaps someone asking.
+    sample_bt: Option<Option<Asking>>,
 }
 
 /// The guest panel's extra action in a room on a Keep: opens My Signet, where the Keep's owner invites.
@@ -82,7 +91,7 @@ impl LobbyScreen {
 
     /// The lobby of the session in the app's slot.
     pub fn new() -> LobbyScreen {
-        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None }
+        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None, asking: None, sample_bt: None }
     }
 
     /// The lobby of `s`, which it puts in the slot on its first frame.
@@ -163,6 +172,40 @@ impl LobbyScreen {
 
     pub fn custom_downloading_sample() -> LobbyScreen {
         LobbyScreen { sample_downloading: true, ..Self::custom_guest_sample() }
+    }
+
+    /// A host with Bluetooth on (screenshots).
+    pub fn bluetooth_sample() -> LobbyScreen {
+        LobbyScreen { sample_bt: Some(None), ..LobbyScreen::lobby_sample() }
+    }
+
+    /// ...and someone asking to join (screenshots).
+    pub fn bluetooth_asking_sample() -> LobbyScreen {
+        let asking = Asking { peer: 1, name: "Wobblewing 9".into(), signed_in: false, more: 1 };
+        LobbyScreen { sample_bt: Some(Some(asking)), ..LobbyScreen::lobby_sample() }
+    }
+
+    /// Tell the room whether the host wants Bluetooth on. The room sees to it,
+    /// here and when this screen is gone.
+    fn bluetooth_tick(&mut self, ctx: &mut Ctx) {
+        // Choosing a backup needs the Bluetooth door shut.
+        let hold = self.protect.is_some() || self.protect_sheet || self.sample;
+        let want = ctx.profile.bluetooth_host && !hold;
+        let radio = ctx.radio;
+        ctx.online.with(|s| s.keep_bluetooth(radio.clone(), want));
+    }
+
+    fn bluetooth_act(&mut self, ctx: &mut Ctx, act: Do) {
+        if self.sample {
+            return;
+        }
+        if matches!(act, Do::On | Do::Off) {
+            // Off first: a door that failed is closed before it is tried again.
+            ctx.online.with(|s| s.stop_bluetooth());
+            ctx.profile.bluetooth_host = act == Do::On;
+            ctx.save_profile();
+        }
+        bluetooth::ask_phone(ctx, act);
     }
 
     fn leave(&mut self, ctx: &mut Ctx, say: Option<&str>) -> Transition {
@@ -353,6 +396,9 @@ enum Act {
     /// "Protect this room?": Not now.
     CloseProtectSheet,
     CancelArming,
+    Bluetooth(Do),
+    /// The host's yes or no to someone at the Bluetooth door.
+    Answer(PeerKey, bool),
 }
 
 /// What the lobby draws, copied out of the session for the frame.
@@ -382,6 +428,9 @@ struct Snap {
     host_unmarked: bool,
     /// The My Signet link, in a room on a Keep (the key its join proved).
     keep_link: Option<String>,
+    /// The host's Bluetooth line, on a phone that has Bluetooth games.
+    bt: Option<bluetooth::Line>,
+    asking: Option<Asking>,
 }
 
 enum Next {
@@ -440,13 +489,14 @@ impl Screen for LobbyScreen {
         }
         if !ctx.online.is_some() {
             if self.had_session {
-                // The room is gone (left elsewhere): nothing to show.
-                self.had_session = false;
+                // The room is gone (left elsewhere): nothing to show. Said every
+                // frame, as a screen change already under way swallows one.
                 return Transition::PopTo("multiplayer");
             }
             return Transition::None;
         }
         self.had_session = true;
+        self.bluetooth_tick(ctx);
         if !self.told_guest && ctx.profile.persona.is_some() && ctx.online.with(|s| s.seated_as_guest()) == Some(true) {
             self.told_guest = true;
             ctx.say(SEATED_AS_GUEST);
@@ -525,6 +575,7 @@ impl Screen for LobbyScreen {
         let mut acts: Vec<Act> = Vec::new();
         let copied = (self.copied < 1.6).then_some(self.copied_link);
         let my_char = ctx.profile.character.min(7);
+        let (radio, want_bt) = (if self.sample_bt.is_some() { BleState::Ready } else { ctx.radio.state() }, ctx.profile.bluetooth_host || self.sample_bt.is_some());
         let Some(snap) = ctx.online.with(|s| Snap {
             is_host: s.is_host() && !self.guest_view,
             lobby: s.me().lobby().cloned(),
@@ -544,6 +595,15 @@ impl Screen for LobbyScreen {
             guests: s.me().lobby().map(|l| l.seats.iter().filter(|x| s.not_signed_in(x)).map(|x| x.id).collect()).unwrap_or_default(),
             host_unmarked: s.host_unmarked(),
             keep_link: self.sample_keep.or_else(|| s.keep_key()).and_then(|key| crate::keeps::keep_invite_link(&key)),
+            bt: match &self.sample_bt {
+                Some(_) => bluetooth::host_line(&BluetoothStatus::On { room: "1A2B".into() }, radio, true, None),
+                None if s.may_have_bluetooth() => bluetooth::host_line(&s.bluetooth(), radio, want_bt, s.bluetooth_error()),
+                None => None,
+            },
+            asking: match &self.sample_bt {
+                Some(asking) => asking.clone(),
+                None => s.pending_joiners().split_first().map(|(p, rest)| Asking { peer: p.peer, name: race_session::proto::shown_name(&p.name), signed_in: s.pending_signed_in(p.peer), more: rest.len() }),
+            },
         }) else {
             // No session yet (a room being opened on the first frame): just the page.
             common::page(ctx.viewport.screen, tm, ui, 0.26, |ui, _| {
@@ -551,7 +611,7 @@ impl Screen for LobbyScreen {
             });
             return Transition::None;
         };
-        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, host_unmarked, keep_link } = snap;
+        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, host_unmarked, keep_link, bt, asking } = snap;
         let (mig, can_protect) = self.migration_at(&mig, is_host, lobby.is_some(), decented_signet::sharing::now_ms());
         if !can_protect {
             self.protect_sheet = false;
@@ -563,6 +623,9 @@ impl Screen for LobbyScreen {
             }
             self.saved_custom.is_some_and(|(_, saved)| saved)
         });
+        // The card's own age: a tap meant for one joiner never answers for the next.
+        self.asking = asking.as_ref().map(|a| (a.peer, self.asking.filter(|(peer, _)| *peer == a.peer).map_or(0.0, |(_, age)| age + ctx.dt)));
+        let ask_age = self.asking.map_or(0.0, |a| a.1);
         let humans = lobby.as_ref().map_or(0, |l| l.humans());
         // A battle needs two ostriches (bots count); the host refuses otherwise.
         let host_can_start = ctx.online.with(|s| s.can_start()).unwrap_or(true);
@@ -589,7 +652,17 @@ impl Screen for LobbyScreen {
 
             // ── seats ──
             let bar_h = 46.0;
-            let grid = Rect::from_min_max(left.min, pos2(left.right(), left.bottom() - bar_h - S2));
+            let mut grid = Rect::from_min_max(left.min, pos2(left.right(), left.bottom() - bar_h - S2));
+            if let Some(line) = &bt {
+                let r = Rect::from_min_size(grid.min, vec2(grid.width(), STRIP_H));
+                grid.min.y = r.bottom() + S2;
+                // The question below covers it while someone asks.
+                if asking.is_none() {
+                    if let Some(act) = bluetooth::strip(ui, r, line, "lobby-bluetooth") {
+                        acts.push(Act::Bluetooth(act));
+                    }
+                }
+            }
             let (cw, ch) = ((grid.width() - S2) / 2.0, (grid.height() - S2 * 3.0) / 4.0);
             let seats: Vec<&SeatView> = lobby.as_ref().map(|l| l.seats.iter().collect()).unwrap_or_default();
             for i in 0..8usize {
@@ -597,6 +670,16 @@ impl Screen for LobbyScreen {
                 let r = Rect::from_min_size(pos2(grid.left() + col as f32 * (cw + S2), grid.top() + row as f32 * (ch + S2)), vec2(cw, ch));
                 let e = widgets::enter(t, 1 + i / 2);
                 widgets::staged(ui, e, vec2(0.0, 24.0), |ui, off| seat_cell(ui.painter(), r.translate(off), seats.get(i).copied(), my_seat, seats.get(i).is_some_and(|s| guests.contains(&s.id)), e));
+            }
+
+            if let Some(a) = &asking {
+                // Over whole rows of seats, never through the middle of one.
+                let above = grid.top() - left.top();
+                let rows = ((ASK_H - above + S2) / (ch + S2)).ceil().max(0.0);
+                let r = Rect::from_min_size(left.min, vec2(left.width(), above - S2 + rows * (ch + S2)));
+                if let Some(yes) = bluetooth::ask_card(ui, r, a, ask_age, tm) {
+                    acts.push(Act::Answer(a.peer, yes));
+                }
             }
 
             // ── the action bar ──
@@ -648,7 +731,7 @@ impl Screen for LobbyScreen {
                 widgets::panel(&p, col, 20.0);
                 let inner = col.shrink2(vec2(14.0, 12.0));
                 if is_host && !guest_view {
-                    host_panel(ui, &p, inner, &code, &room_status, room_ok, nearby_only, copied, lobby.as_ref(), &mut acts);
+                    host_panel(ui, &p, inner, &code, &room_status, room_ok, nearby_only.then_some(if bt.as_ref().is_some_and(|l| l.on) { migration::NEARBY_JOIN_BLUETOOTH } else { migration::NEARBY_JOIN }), copied, lobby.as_ref(), &mut acts);
                 } else {
                     guest_panel(ui, &p, inner, lobby.as_ref(), rtt, connecting, downloading, track_error.as_deref(), saved, keep_link.is_some(), host_unmarked, &mut acts);
                 }
@@ -800,7 +883,9 @@ impl Screen for LobbyScreen {
                 Act::Protect => {
                     feedback::tap(ctx);
                     let guest = lobby.as_ref().and_then(|l| l.seats.iter().find(|s| guests.contains(&s.id)));
-                    if let Some(guest) = guest {
+                    if let Some(Some(why)) = ctx.online.with(|s| s.bluetooth_blocks_backup()) {
+                        ctx.say(migration::plain_reason(&why));
+                    } else if let Some(guest) = guest {
                         ctx.say(online::needs_sign_in(&guest.name));
                     } else if online_code {
                         self.protect_sheet = true;
@@ -821,9 +906,14 @@ impl Screen for LobbyScreen {
                             self.copied = 99.0;
                             self.protect = Some(0.0);
                         }
-                        Some(Err(e)) => ctx.say(e),
+                        Some(Err(e)) => ctx.say(migration::plain_reason(&e)),
                         None => {}
                     }
+                }
+                Act::Bluetooth(act) => self.bluetooth_act(ctx, act),
+                Act::Answer(peer, yes) => {
+                    if yes { feedback::select(ctx) } else { feedback::back(ctx) }
+                    ctx.online.with(|s| if yes { s.accept(peer) } else { s.decline(peer) });
                 }
                 Act::CloseProtectSheet => {
                     feedback::back(ctx);
@@ -844,11 +934,11 @@ fn level_index(l: BotLevel) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn host_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, code: &Option<String>, status: &str, room_ok: bool, nearby_only: bool, copied: Option<bool>, lobby: Option<&race_session::LobbyView>, acts: &mut Vec<Act>) {
-    if nearby_only {
+fn host_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, code: &Option<String>, status: &str, room_ok: bool, nearby_only: Option<&str>, copied: Option<bool>, lobby: Option<&race_session::LobbyView>, acts: &mut Vec<Act>) {
+    if let Some(how) = nearby_only {
         // No code works here: say how friends join instead of the code, Copy and Share.
         let area = Rect::from_min_max(pos2(inner.left(), inner.top() + 2.0), pos2(inner.right(), inner.top() + 62.0));
-        let g = migration::wrapped(p, migration::NEARBY_JOIN, theme::title, 18.0, 12.0, theme::TEXT, area.width(), 2);
+        let g = migration::wrapped(p, how, theme::title, 18.0, 12.0, theme::TEXT, area.width(), 2);
         p.galley(pos2(area.left(), area.center().y - g.size().y / 2.0), g, theme::TEXT);
     } else {
         room_code(ui, p, inner, code, room_ok, copied, acts);

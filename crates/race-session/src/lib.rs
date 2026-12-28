@@ -11,6 +11,7 @@
 //! - [`transport`]: the `HostTransport` / `ClientTransport` traits, the
 //!   loopback hub (virtual clock, latency, jitter, loss) and the mux.
 //! - [`net`]: QUIC over `decented-net` (room code online, Nearby on the LAN).
+//! - [`door`]: a hosted room's two doors, the network and Bluetooth, as one.
 //! - [`proto`]: the wire messages.
 //!
 //! Every update takes the time explicitly (`now_ms`), so whole races run on a
@@ -20,6 +21,8 @@
 pub mod client;
 #[cfg(feature = "native")]
 pub mod clock;
+#[cfg(feature = "native")]
+pub mod door;
 pub mod host;
 #[cfg(feature = "native")]
 pub mod invite;
@@ -40,19 +43,21 @@ mod tests;
 
 #[cfg(feature = "native")]
 pub use client::{ClientPhase, ClientSession, ClientStats, MigrationClientBatch};
-pub use host::{HostAuthority, HostConfig, HostPhase, HostStats};
+#[cfg(feature = "native")]
+pub use door::{BluetoothStatus, HostLink, Radio, BLUETOOTH_LOCKED};
+pub use host::{HostAuthority, HostConfig, HostPhase, HostStats, PendingJoiner, MAX_BLUETOOTH_PLAYERS, MAX_PENDING, PENDING_MS};
 #[cfg(feature = "native")]
 pub use local::LocalRace;
 #[cfg(feature = "native")]
 pub use invite::{format_invite_link, parse_invite_link};
 #[cfg(feature = "native")]
 pub use net::{
-    browse_nearby, host_room, host_virtual_room, join_code, join_invite, join_nearby, join_virtual, load_identity, net_config, Admission, InviteId, JoinInfo,
+    browse_nearby, host_room, host_virtual_room, join_code, join_invite, join_nearby, join_virtual, load_identity, net_config, random_room_id, Admission, InviteId, JoinInfo,
     QuicClient, QuicHost, APP_TAG, SIGN_IN_TO_JOIN, INVITE_NOT_ADMITTED, INVITE_NO_ANSWER,
 };
 pub use proto::{BattleNet, BattleSetup, KeepPass, LobbyView, ResultRow, ResultsView, SeatView, PROTO_VERSION};
 pub use transport::{
-    ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostTransport, LinkPath, LinkStats, NullHostTransport, PeerKey,
+    is_bluetooth_peer, ClientNetEvent, ClientTransport, HostIdentity, HostNetEvent, HostProof, HostTransport, LinkPath, LinkStats, NullHostTransport, PeerKey,
 };
 #[cfg(feature = "native")]
 pub use transport::{LoopClock, LoopbackConfig, LoopbackHub, MuxHostTransport};

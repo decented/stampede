@@ -26,6 +26,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Over Bluetooth.
+mod bluetooth;
 /// Signed out, and on the same Wi-Fi.
 mod nearby;
 
@@ -1699,7 +1701,7 @@ fn a_room_with_a_bluetooth_player_refuses_arming_with_a_visible_reason() {
         },
         rx,
     );
-    let mut host = open_room(&cfg, id, QuicHost::new(room));
+    let mut host = open_room(&cfg, id, QuicHost::over_radio(room));
     let (joiner, host_end) = decented_net::virtual_pair("BLE", "host", 256);
     radio.try_send(host_end).expect("the host takes the link");
     let guest_id = approved();

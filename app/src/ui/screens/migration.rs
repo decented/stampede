@@ -39,6 +39,8 @@ pub const REJOIN: &str = "Everyone here now will need to join again: on their ph
 
 /// A nearby-only room's host panel, in place of the room code, Copy and Share.
 pub const NEARBY_JOIN: &str = "Same Wi-Fi only — friends join from Nearby";
+/// ...and while the room has Bluetooth on.
+pub const NEARBY_JOIN_BLUETOOTH: &str = "Same Wi-Fi or Bluetooth — friends join from Nearby";
 
 /// The egui area of "Protect this room?" (tests look for it).
 pub const SHEET_ID: &str = "migration-nearby-sheet";
