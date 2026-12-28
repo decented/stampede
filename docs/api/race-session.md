@@ -154,6 +154,20 @@ signature by its game key over the door key; the client accepts nothing else fir
 A signed-in host is then shown as verified and a signed-out one as "not signed in".
 An approval for another key counts as none.
 
+**What a joiner gives away.** This is one-sided. Asking to join sends the joiner's
+lasting game key, and their approval if they are signed in, to a host that has proved
+nothing yet: the host is asked about a person, and its card says whether they are signed in.
+Anyone in range can advertise a room and collect both, so a phone that asks can be
+recognised again, and a signed-in one by its My Signet persona.
+
+**Advertising in a race.** The room goes on advertising until the host leaves or turns
+Bluetooth off, during a race too, so that a player who dropped out finds it again. Until
+the room is back in the lobby they are told that the race is on. It costs some battery and airtime.
+
+**One phone, two seats.** Keys are not compared between the doors, so a modified phone could
+hold a seat by each. A guest's key costs nothing to make, so comparing them would
+stop only honest phones, and the app has one session at a time.
+
 **Rate.** Bluetooth peers get snapshots at 15 Hz and Wi-Fi peers at 30 Hz, chosen by
 door. The client works out its interpolation delay and the net report from the gap
 between the snapshots it gets, so a 30 Hz link behaves as before. A Bluetooth client

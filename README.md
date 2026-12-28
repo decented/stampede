@@ -30,6 +30,12 @@ Up to three players can be on Bluetooth in one room, beside the Wi-Fi players.
 Their phones get race updates 15 times a second instead of 30. A room with a
 Bluetooth player in it can't be protected by a backup phone.
 
+Two things to know. A player who taps Ask shows that host their game's lasting key,
+and their My Signet approval if they are signed in, before the host has shown who
+they are: anyone close by can call a game "Bluetooth game 1A2B". And a room can be
+found over Bluetooth until its host leaves or turns Bluetooth off, during a race too, so that
+a player who dropped out can find it again and join the next round.
+
 ## Layout
 
 One cargo workspace. Each crate has an API note in `docs/api/`.
