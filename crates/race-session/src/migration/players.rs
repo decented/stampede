@@ -264,7 +264,7 @@ impl PlayerHost {
     /// listener is touched; only a refused pin or membership update (after
     /// those checks) can return it changed.
     pub fn new(
-        network: QuicHost,
+        mut network: QuicHost,
         descriptor: &Descriptor,
         live: &LivePrimary,
     ) -> std::result::Result<Self, PlayerHostRefused> {
@@ -272,6 +272,7 @@ impl PlayerHost {
             Ok(membership) => membership,
             Err(error) => return Err(PlayerHostRefused { error, network }),
         };
+        network.expect_no_hello();
         let root = &descriptor.root;
         Ok(Self {
             network,

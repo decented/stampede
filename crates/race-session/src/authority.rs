@@ -287,6 +287,9 @@ impl HostTransport for CaptureLink {
     fn rtt_ms(&self, p: PeerKey) -> Option<u32> {
         self.0.lock().unwrap().rtts.get(&p).copied().flatten()
     }
+    fn guest(&self, _: PeerKey) -> bool {
+        false
+    }
     fn shutdown(&mut self) {
         self.0.lock().unwrap().push(Effect::Shutdown);
     }

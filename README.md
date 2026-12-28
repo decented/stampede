@@ -9,6 +9,18 @@ also on Zapstore, and an installed copy offers new versions in-app; the Linux
 packages do not update themselves. To build from source, see
 [Desktop](#desktop) and [Linux packages](#linux-packages-deb-and-appimage).
 
+## Playing with others
+
+- **Alone or on the same Wi-Fi: no sign-in.** Racing solo, training, designing
+  tracks, and hosting or joining a nearby game all work without an account.
+- **Online: sign in with My Signet.** Hosting with a room code, joining by code
+  or link, invites and Keeps need it.
+
+Anyone on the same Wi-Fi can join a room they see under Nearby games. There is
+no Accept step, and that includes the Wi-Fi side of an online room. Someone who
+is not signed in shows the others the name they typed, their ostrich and the
+words "not signed in". That name proves nothing about who they are.
+
 ## Layout
 
 One cargo workspace. Each crate has an API note in `docs/api/`.

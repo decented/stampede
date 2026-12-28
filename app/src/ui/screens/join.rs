@@ -262,7 +262,7 @@ impl JoinScreen {
         self.attempt += 1;
         let r = match self.invite_connector.as_mut() {
             Some(c) => c(&invite.host_key, &invite.secret),
-            None => OnlineSession::join_invite(ctx.data_dir, invite.host_key, invite.secret, &ctx.profile.name, ctx.profile.character),
+            None => OnlineSession::join_invite(ctx.data_dir, invite.host_key, invite.secret, ctx.profile.shown_name(), ctx.profile.character),
         };
         match r {
             Ok(s) => {
@@ -286,7 +286,7 @@ impl JoinScreen {
         self.attempt += 1;
         let r = match self.connector.as_mut() {
             Some(c) => c(code),
-            None => OnlineSession::join_code(ctx.data_dir, code, &ctx.profile.name, ctx.profile.character),
+            None => OnlineSession::join_code(ctx.data_dir, code, ctx.profile.shown_name(), ctx.profile.character),
         };
         match r {
             Ok(s) => {
@@ -367,6 +367,12 @@ impl Screen for JoinScreen {
         true
     }
 
+    /// Not when Nearby hands over a session of its own, nor for a link that
+    /// leads nowhere (the page only says so).
+    fn needs_online(&self) -> bool {
+        self.pending.is_none() && !matches!(self.auto, Some(JoinTarget::BadInvite))
+    }
+
     fn update(&mut self, ctx: &mut Ctx) -> Transition {
         common::begin(ctx, &mut self.t);
         self.shake = (self.shake - ctx.dt * 3.0).max(0.0);
@@ -390,6 +396,10 @@ impl Screen for JoinScreen {
             };
             if !already || !matches!(self.stage, Stage::Connecting { .. }) {
                 ctx.online.leave();
+                if target != JoinTarget::BadInvite && super::account::needs_sign_in(ctx) {
+                    // Here from Nearby and not signed in: the link needs that first.
+                    return Transition::Replace(Box::new(JoinScreen::with_target(target)));
+                }
                 self.auto = Some(target);
             }
         }
@@ -476,7 +486,8 @@ impl Screen for JoinScreen {
                     Step::Gone => self.stage = Stage::Failed("The connection was cancelled.".into()),
                     Step::Waiting if age > GIVE_UP_SECS => {
                         log::info!("join: gave up after {age:.0}s");
-                        self.fail(ctx, "That's taking too long. Check you are online and the host is still waiting, then try again.".into());
+                        let check = if self.retry { "you are online" } else { "you are both on the same Wi-Fi" };
+                        self.fail(ctx, format!("That's taking too long. Check {check} and the host is still waiting, then try again."));
                     }
                     Step::Waiting => {}
                 }

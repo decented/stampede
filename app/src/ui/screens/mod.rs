@@ -194,6 +194,13 @@ pub trait Screen {
     fn uses_online(&self) -> bool {
         false
     }
+
+    /// Opening this screen starts an online game (a room code, a link, an
+    /// invite, a Keep, a room with a code), so it needs My Signet's approval
+    /// first. A game on the same Wi-Fi does not.
+    fn needs_online(&self) -> bool {
+        false
+    }
 }
 
 /// The screens `--shot` and `--screen` can name, plus staged variants (`*_sample`)
@@ -203,7 +210,7 @@ pub const SCREENS: &[(&str, fn() -> Box<dyn Screen>)] = &[
     ("migration_picker_sample", || Box::new(migration::SampleScreen::new(1))),
     ("migration_sheet_sample", || Box::new(migration::SampleScreen::new(2))),
     ("migration_stopped_sample", || Box::new(migration::SampleScreen::new(3))),
-    ("signin", || Box::new(account::AccountScreen::sample())),
+    ("signin", || Box::new(account::AccountScreen::manage())),
     ("play_online", || Box::new(account::AccountScreen::online(None))),
     ("designer", || Box::new(designer::DesignerScreen::new())),
     ("designer_sample", || Box::new(designer::DesignerScreen::sample())),
@@ -533,6 +540,11 @@ impl Router {
                     while self.stack.len() > 1 && self.stack.last().is_some_and(|s| s.uses_online()) {
                         self.stack.pop();
                     }
+                    // Only an online screen left (the app was opened on one): it
+                    // has no session to show any more.
+                    if self.top().uses_online() {
+                        self.stack = vec![Box::new(multiplayer::MultiplayerScreen::new())];
+                    }
                 }
             }
             Transition::None | Transition::Quit => {}
@@ -587,6 +599,27 @@ mod tests {
         r.apply(Transition::Replace(Box::new(Named("e"))));
         settle(&mut r);
         assert_eq!(r.names(), ["e"]);
+    }
+
+    #[test]
+    fn leaving_an_online_screen_never_stays_on_it() {
+        struct Online;
+        impl Screen for Online {
+            fn name(&self) -> &'static str { "lobby" }
+            fn uses_online(&self) -> bool { true }
+        }
+        let mut r = Router::new(Box::new(Online));
+        r.apply(Transition::PopTo("multiplayer"));
+        settle(&mut r);
+        assert_eq!(r.names(), ["multiplayer"], "opened on it");
+        let mut r = Router::new(Box::new(Named("menu")));
+        for _ in 0..2 {
+            r.apply(Transition::Push(Box::new(Online)));
+            settle(&mut r);
+        }
+        r.apply(Transition::PopTo("multiplayer"));
+        settle(&mut r);
+        assert_eq!(r.names(), ["menu"], "the first other screen");
     }
 
     #[test]

@@ -463,7 +463,7 @@ mod tests {
             let text = invite_failure_text(why);
             assert_eq!(text, UNREACHABLE, "{why}");
         }
-        assert_eq!(invite_failure_text("Sign in with My Signet to play."), "Sign in with My Signet to play.");
+        assert_eq!(invite_failure_text("Sign in with My Signet to play online."), "Sign in with My Signet to play online.");
         assert_eq!(invite_failure_text("Room full. Ask the host to make space, or start your own game."), "Room full. Ask the host to make space, or start your own game.");
     }
 

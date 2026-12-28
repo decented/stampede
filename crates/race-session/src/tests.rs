@@ -1983,9 +1983,9 @@ mod keep_pass {
     #[test]
     fn a_session_that_cannot_decode_a_message_stays_in_the_room_and_reads_the_next_one() {
         // What an older app does with a message it does not know. The index is one past
-        // the last variant (`Left`, the newest), so it is unknown to this build too; the
+        // the last variant (`NotSignedIn`, the newest), so it is unknown to this build too; the
         // assert below proves it rather than trusting a number.
-        let unknown = encode(&ToClient::Left { racer: 0, finished: false })[0] + 1;
+        let unknown = encode(&ToClient::NotSignedIn { seats: Vec::new() })[0] + 1;
         assert!(decode::<ToClient>(&[unknown, 1, 2, 3]).is_none(), "index {unknown} must be beyond the last variant");
         let (clock, t) = LoopClock::manual();
         t.store(100_000, Ordering::Relaxed);

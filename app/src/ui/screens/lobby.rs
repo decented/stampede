@@ -31,6 +31,8 @@ pub struct LobbyScreen {
     open_host: bool,
     /// Holds back the card for a short wait for the backup.
     mig_delay: migration::BehindDelay,
+    /// Has the player been told [`SEATED_AS_GUEST`]?
+    told_guest: bool,
     /// The slot held a session at some point (it is gone now: leave).
     had_session: bool,
     /// The character last sent to the host (not resent every frame).
@@ -80,7 +82,7 @@ impl LobbyScreen {
 
     /// The lobby of the session in the app's slot.
     pub fn new() -> LobbyScreen {
-        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None }
+        LobbyScreen { staged: None, t: 0.0, sample: false, copied: 99.0, copied_link: false, open_host: false, mig_delay: Default::default(), told_guest: false, had_session: false, sent_char: None, join_prompt: None, leaving: false, sample_battle: None, guest_view: false, picker: None, picker_scroll: 0.0, protect: None, protect_sheet: false, saved_custom: None, sample_downloading: false, sample_keep: None }
     }
 
     /// The lobby of `s`, which it puts in the slot on its first frame.
@@ -96,8 +98,8 @@ impl LobbyScreen {
 
     /// Designer / build lobby: open a real room on this checked track.
     pub fn invite_custom(ctx: &mut Ctx, track: &CustomTrack) -> Transition {
-        if let Some(gate) = super::account::gate(ctx) { return gate; }
-        match OnlineSession::host_custom(ctx.data_dir, &ctx.profile.name, ctx.profile.character, track) {
+        if let Some(gate) = super::account::gate_track(ctx, track) { return gate; }
+        match OnlineSession::host_custom(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, track) {
             Ok(s) => { ctx.online.put(s); Transition::Push(Box::new(Self::new())) }
             Err(e) => { ctx.say(e); Transition::None }
         }
@@ -211,7 +213,7 @@ impl LobbyScreen {
                 let row = Rect::from_min_size(pos2(list.left(), list.top() + i as f32 * (rh + S2) - scroll), vec2(list.width(), rh));
                 if !list.contains_rect(row) { continue; }
                 widgets::well(&p, row, 12.0);
-                p.text(row.left_center() + vec2(16.0, -8.0), Align2::LEFT_CENTER, &track.name, theme::title(20.0), theme::TEXT);
+                p.text(row.left_center() + vec2(16.0, -8.0), Align2::LEFT_CENTER, race_session::proto::shown_name(&track.name), theme::title(20.0), theme::TEXT);
                 p.text(row.left_center() + vec2(16.0, 12.0), Align2::LEFT_CENTER, format!("{} laps", track.laps), theme::ui_medium(11.5), theme::TEXT_DIM);
                 let button = Rect::from_min_size(pos2(row.right() - 116.0, row.top() + 7.0), vec2(108.0, 40.0));
                 if widgets::button(ui, button, &format!("lobby-choose-track-{i}"), &Btn::primary("Choose").size(16.0)).clicked() { picked = Some(i); }
@@ -246,8 +248,17 @@ pub fn character_chip(p: &Painter, c: egui::Pos2, r: f32, character: u8) {
     widgets::chip(p, c, r, from_f3(Character::get(character.min(7)).body));
 }
 
-/// One seat: chip, name, ostrich, and the seat's badges.
-pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8>, e: f32) {
+/// Under the name of someone playing without My Signet. A plain fact: the name
+/// is only what they typed.
+pub const NOT_SIGNED_IN: &str = "not signed in";
+/// Told once to a signed-in player whose approval this room's host could not check.
+pub const SEATED_AS_GUEST: &str = "The host couldn't check your sign-in, so you're racing as a guest.";
+/// The room's status for a host who is not signed in.
+pub const NEARBY_SIGNED_OUT: &str = "Nearby only. Sign in to play online.";
+
+/// One seat: chip, name, ostrich (or that its player is not signed in), and
+/// the seat's badges.
+pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8>, guest: bool, e: f32) {
     let mut p = p.clone();
     p.set_opacity(e.clamp(0.0, 1.0));
     widgets::well(&p, rect, 12.0);
@@ -266,7 +277,9 @@ pub fn seat_cell(p: &Painter, rect: Rect, seat: Option<&SeatView>, me: Option<u8
     let name_w = (right - tx - 34.0).max(40.0);
     let size = art::fit_size(&p, &s.name, theme::ui_bold, 13.5, name_w);
     p.text(pos2(tx, rect.center().y - 8.0), Align2::LEFT_CENTER, &s.name, theme::ui_bold(size), theme::TEXT);
-    p.text(pos2(tx, rect.center().y + 8.5), Align2::LEFT_CENTER, ch.name, theme::ui_medium(10.5), theme::TEXT_DIM);
+    let under = if guest { NOT_SIGNED_IN } else { ch.name };
+    let size = art::fit_size(&p, under, theme::ui_medium, 10.5, name_w);
+    p.text(pos2(tx, rect.center().y + 8.5), Align2::LEFT_CENTER, under, theme::ui_medium(size), theme::TEXT_DIM);
     // badges, right to left
     let mut x = right;
     if s.bot {
@@ -291,6 +304,9 @@ fn status_lines(s: &OnlineSession) -> String {
     }
     if !st.ready {
         return "Opening the room...".into();
+    }
+    if s.signed_out_host() {
+        return NEARBY_SIGNED_OUT.into();
     }
     let lan = match st.lan {
         Some(a) if a.ip().is_unspecified() => "Nearby: on".to_string(),
@@ -360,6 +376,10 @@ struct Snap {
     online_code: bool,
     /// The room is on this Wi-Fi only: no code to share.
     nearby_only: bool,
+    /// The seats of players who are not signed in.
+    guests: Vec<u8>,
+    /// The host showed this phone no approval, and no seat on show says so.
+    host_unmarked: bool,
     /// The My Signet link, in a room on a Keep (the key its join proved).
     keep_link: Option<String>,
 }
@@ -380,6 +400,12 @@ impl Screen for LobbyScreen {
         true
     }
 
+    /// The room itself was opened (and checked) before this screen, unless
+    /// this screen is to open one.
+    fn needs_online(&self) -> bool {
+        self.open_host
+    }
+
     fn on_background(&mut self, _ctx: &mut Ctx) {
         feedback::on_background();
     }
@@ -396,9 +422,10 @@ impl Screen for LobbyScreen {
         }
         if self.open_host && !ctx.online.is_some() && ctx.opts.shot.is_none() {
             self.open_host = false;
-            match OnlineSession::host(ctx.data_dir, &ctx.profile.name, ctx.profile.character, dev_host_config()) {
+            match OnlineSession::host(ctx.data_dir, ctx.profile.shown_name(), ctx.profile.character, dev_host_config()) {
                 Ok(s) => ctx.online.put(s),
-                Err(e) => ctx.say(e),
+                // No room, so nothing for this screen to show.
+                Err(e) => return self.leave(ctx, Some(&e)),
             }
         }
         // A join link while in a room: ask before leaving it.
@@ -420,6 +447,10 @@ impl Screen for LobbyScreen {
             return Transition::None;
         }
         self.had_session = true;
+        if !self.told_guest && ctx.profile.persona.is_some() && ctx.online.with(|s| s.seated_as_guest()) == Some(true) {
+            self.told_guest = true;
+            ctx.say(SEATED_AS_GUEST);
+        }
         let attire = crate::ui::progress::attire(ctx.profile, ctx.profile.character);
         let (want_char, sent) = (ctx.profile.character.min(7), self.sent_char);
         let autoready = crate::dev::var_set("STAMPEDE_AUTOREADY") && self.t > 1.0;
@@ -510,6 +541,8 @@ impl Screen for LobbyScreen {
             host_name: s.me().lobby().and_then(|l| l.seats.iter().find(|x| x.host)).map_or_else(|| "The host".to_string(), |h| h.name.clone()),
             online_code: s.has_online_code(),
             nearby_only: s.nearby_only(),
+            guests: s.me().lobby().map(|l| l.seats.iter().filter(|x| s.not_signed_in(x)).map(|x| x.id).collect()).unwrap_or_default(),
+            host_unmarked: s.host_unmarked(),
             keep_link: self.sample_keep.or_else(|| s.keep_key()).and_then(|key| crate::keeps::keep_invite_link(&key)),
         }) else {
             // No session yet (a room being opened on the first frame): just the page.
@@ -518,7 +551,7 @@ impl Screen for LobbyScreen {
             });
             return Transition::None;
         };
-        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, keep_link } = snap;
+        let Snap { is_host, lobby, my_seat, me_ready, code, room_status, code_ok: room_ok, rtt, custom, downloading, track_error, migration: mig, host_name, online_code, nearby_only, guests, host_unmarked, keep_link } = snap;
         let (mig, can_protect) = self.migration_at(&mig, is_host, lobby.is_some(), decented_signet::sharing::now_ms());
         if !can_protect {
             self.protect_sheet = false;
@@ -563,7 +596,7 @@ impl Screen for LobbyScreen {
                 let (col, row) = (i / 4, i % 4);
                 let r = Rect::from_min_size(pos2(grid.left() + col as f32 * (cw + S2), grid.top() + row as f32 * (ch + S2)), vec2(cw, ch));
                 let e = widgets::enter(t, 1 + i / 2);
-                widgets::staged(ui, e, vec2(0.0, 24.0), |ui, off| seat_cell(ui.painter(), r.translate(off), seats.get(i).copied(), my_seat, e));
+                widgets::staged(ui, e, vec2(0.0, 24.0), |ui, off| seat_cell(ui.painter(), r.translate(off), seats.get(i).copied(), my_seat, seats.get(i).is_some_and(|s| guests.contains(&s.id)), e));
             }
 
             // ── the action bar ──
@@ -573,11 +606,19 @@ impl Screen for LobbyScreen {
             let orect = Rect::from_min_size(pos2(left.left(), by), vec2(ow, bar_h));
             widgets::staged(ui, widgets::enter(t, 5), vec2(0.0, 20.0), |ui, off| {
                 let r = orect.translate(off);
-                if widgets::button(ui, r, "lobby-ostrich", &Btn::new(ch_def.name).size(16.0)).clicked() {
+                // Too narrow for both words side by side: "change" goes underneath.
+                let narrow = r.width() < 136.0;
+                let mut btn = Btn::new(ch_def.name).size(16.0);
+                if narrow {
+                    btn = btn.sub("change");
+                }
+                if widgets::button(ui, r, "lobby-ostrich", &btn).clicked() {
                     acts.push(Act::Ostrich);
                 }
                 widgets::chip(ui.painter(), pos2(r.left() + 18.0, r.center().y), 8.0, from_f3(ch_def.body));
-                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "change", theme::ui_bold(10.0), theme::TEXT_DIM);
+                if !narrow {
+                    ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "change", theme::ui_bold(10.0), theme::TEXT_DIM);
+                }
             });
             let start_w = if is_host { 104.0 } else { 0.0 };
             let rrect = Rect::from_min_max(pos2(orect.right() + S2, by), pos2(left.right() - if is_host { start_w + S2 } else { 0.0 }, by + bar_h));
@@ -609,7 +650,7 @@ impl Screen for LobbyScreen {
                 if is_host && !guest_view {
                     host_panel(ui, &p, inner, &code, &room_status, room_ok, nearby_only, copied, lobby.as_ref(), &mut acts);
                 } else {
-                    guest_panel(ui, &p, inner, lobby.as_ref(), rtt, connecting, downloading, track_error.as_deref(), saved, keep_link.is_some(), &mut acts);
+                    guest_panel(ui, &p, inner, lobby.as_ref(), rtt, connecting, downloading, track_error.as_deref(), saved, keep_link.is_some(), host_unmarked, &mut acts);
                 }
             });
         });
@@ -758,7 +799,10 @@ impl Screen for LobbyScreen {
                 }
                 Act::Protect => {
                     feedback::tap(ctx);
-                    if online_code {
+                    let guest = lobby.as_ref().and_then(|l| l.seats.iter().find(|s| guests.contains(&s.id)));
+                    if let Some(guest) = guest {
+                        ctx.say(online::needs_sign_in(&guest.name));
+                    } else if online_code {
                         self.protect_sheet = true;
                     } else {
                         self.protect = Some(0.0);
@@ -923,7 +967,7 @@ fn settings_rows(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&rac
 }
 
 #[allow(clippy::too_many_arguments)]
-fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_session::LobbyView>, rtt: Option<u32>, connecting: bool, downloading: bool, track_error: Option<&str>, saved: bool, keep: bool, acts: &mut Vec<Act>) {
+fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_session::LobbyView>, rtt: Option<u32>, connecting: bool, downloading: bool, track_error: Option<&str>, saved: bool, keep: bool, host_unmarked: bool, acts: &mut Vec<Act>) {
     let _ = ui;
     let Some(l) = lobby else {
         p.text(inner.center(), Align2::CENTER_CENTER, "Joining...", theme::title(22.0), theme::TEXT_DIM);
@@ -933,7 +977,9 @@ fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_
     // On a Keep, a custom track (Save button) or a Battle (an extra row) leaves no room for one more
     // action on the shortest phone: the card and the rows close up a little.
     let squeeze = keep && (l.custom.is_some() || l.battle.is_some());
-    let card = Rect::from_min_size(inner.min, vec2(inner.width(), if squeeze { 108.0 } else { 124.0 }));
+    // One more row closes up the same way.
+    let tight = squeeze || host_unmarked;
+    let card = Rect::from_min_size(inner.min, vec2(inner.width(), if tight { 108.0 } else { 124.0 }));
     if downloading {
         widgets::well(p, card, 14.0);
         let text = track_error.map(|e| format!("Couldn't download the track: {e}")).unwrap_or_else(|| "Downloading track…".into());
@@ -944,12 +990,16 @@ fn guest_panel(ui: &mut egui::Ui, p: &Painter, inner: Rect, lobby: Option<&race_
         let info = tracks::info(l.battle.map_or(l.track, |b| b.arena));
         tracks::card(ui, card, "lobby-track", &info, false, None, None, false, 1.0);
     }
-    let (step, last) = if squeeze { (18.0, 20.0) } else { (22.0, 26.0) };
+    let (step, last) = if tight { (18.0, 20.0) } else { (22.0, 26.0) };
     let mut y = card.bottom() + 14.0;
     let line = |y: f32, a: &str, b: &str| {
         p.text(pos2(inner.left() + 2.0, y), Align2::LEFT_CENTER, a, theme::ui_bold(12.0), theme::SAND);
         p.text(pos2(inner.right() - 2.0, y), Align2::RIGHT_CENTER, b, theme::ui_bold(12.5), theme::TEXT);
     };
+    if host_unmarked {
+        line(y, "Host", NOT_SIGNED_IN);
+        y += step;
+    }
     match l.battle {
         Some(b) => {
             line(y, "Mode", "Battle (Feather Frenzy)");

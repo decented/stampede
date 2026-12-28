@@ -111,7 +111,7 @@ impl Screen for MenuScreen {
             let chip_rect = Rect::from_min_size(pos2(safe.left() + S4, safe.top() + S3 + wsize * 1.45), vec2(wsize * 4.6, 34.0));
             widgets::staged(ui, chip_e, vec2(-24.0, 0.0), |ui, off| {
                 let r = chip_rect.translate(off);
-                let name = ctx.profile.name.clone();
+                let name = ctx.profile.shown_name().to_string();
                 let resp = widgets::button(ui, r, "menu-profile", &Btn::ghost(&name).size(15.0));
                 let p = ui.painter().clone();
                 widgets::chip(&p, pos2(r.right() - 17.0, r.center().y), 9.0, art::from_f3(ch.body));
@@ -170,14 +170,16 @@ impl Screen for MenuScreen {
                 row(2, 0, row_h),
                 row(2, 1, row_h),
             ];
+            // Half a narrow screen holds a short line only.
+            let brief = |long: &'static str, short: &'static str| if portrait { short } else { long };
             let items: [(&str, Btn, &str); 7] = [
                 ("menu-race", Btn::primary("Race").icon(Icon::Flag).sub("Quick Race, Cups, Time Trial, Battle").size(32.0), "race"),
                 ("menu-chal", Btn::new("Challenges").icon(Icon::Medal).sub(&chal_sub), "chal"),
                 ("menu-multi", Btn::new("Multiplayer").icon(Icon::Globe).sub("Host, join or nearby"), "multi"),
-                ("menu-train", Btn::new("Training").icon(Icon::Wheel).sub("Paddock drills & track lessons"), "train"),
+                ("menu-train", Btn::new("Training").icon(Icon::Wheel).sub(brief("Paddock drills & track lessons", "Drills & lessons")), "train"),
                 ("menu-garage", Btn::new("Garage").icon(Icon::Ostrich).sub("Pick your ostrich"), "garage"),
-                ("menu-settings", Btn::new("Settings").icon(Icon::Gear).sub("Steering, camera & sound"), "settings"),
-                ("menu-tracks", Btn::new("My Tracks").icon(Icon::Flag).sub("Draw, run or drive your own"), "tracks"),
+                ("menu-settings", Btn::new("Settings").icon(Icon::Gear).sub(brief("Steering, camera & sound", "Camera & sound")), "settings"),
+                ("menu-tracks", Btn::new("My Tracks").icon(Icon::Flag).sub(brief("Draw, run or drive your own", "Draw your own")), "tracks"),
             ];
             for (i, (salt, btn, tag)) in items.iter().enumerate() {
                 let e = widgets::enter(t, i);

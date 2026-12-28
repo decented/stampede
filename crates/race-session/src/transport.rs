@@ -113,6 +113,10 @@ pub trait HostTransport: Send {
     /// Required, so a wrapper cannot silently fall back to rotation.
     fn set_open_keeping_token(&mut self, open: bool);
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32>;
+    /// Whether this peer was seated without a My Signet approval (a guest from
+    /// nearby). Required, so a wrapper cannot hide one: guests are shown as
+    /// such and keep a room from being armed.
+    fn guest(&self, peer: PeerKey) -> bool;
     /// Tell every peer the host is leaving.
     fn shutdown(&mut self);
 }
@@ -148,6 +152,9 @@ impl HostTransport for NullHostTransport {
     fn set_open_keeping_token(&mut self, _: bool) {}
     fn rtt_ms(&self, _: PeerKey) -> Option<u32> {
         None
+    }
+    fn guest(&self, _: PeerKey) -> bool {
+        false
     }
     fn shutdown(&mut self) {}
 }

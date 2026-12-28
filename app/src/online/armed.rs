@@ -366,6 +366,15 @@ impl Role {
         }
     }
 
+    /// In (or on the way into, or out of) a protected room. A joiner's
+    /// coordinator waiting to be asked, and a host still asking, are not.
+    pub(super) fn armed(&self) -> bool {
+        !matches!(
+            self,
+            Role::Plain | Role::ClientArming(_) | Role::HostArming(_) | Role::Ended
+        )
+    }
+
     /// The room's authority lives in this role (not in the plain host).
     pub(super) fn hosts(&self) -> bool {
         matches!(

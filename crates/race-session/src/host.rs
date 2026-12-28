@@ -263,6 +263,13 @@ pub struct HostAuthority {
     /// next `update`, on the clock that `update` is given.
     #[serde(skip)]
     lan_token_hold_ms: Option<u64>,
+    /// The host's own player has no My Signet approval. Like every guest mark
+    /// it is link state, in no checkpoint: a guest is never in an armed room.
+    #[serde(skip)]
+    own_guest: bool,
+    /// The seats last sent as [`ToClient::NotSignedIn`].
+    #[serde(skip)]
+    guest_seats: Vec<u8>,
 }
 
 impl HostAuthority {
@@ -299,6 +306,8 @@ impl HostAuthority {
             migration_held: VecDeque::new(),
             lan_token_held_until: None,
             lan_token_hold_ms: None,
+            own_guest: false,
+            guest_seats: Vec::new(),
         }
     }
 
@@ -447,6 +456,24 @@ impl HostAuthority {
             self.send(peer, &ToClient::Migration(part));
         }
         Ok(())
+    }
+
+    /// Whether the host's own player is playing without a My Signet approval.
+    pub fn set_own_guest(&mut self, guest: bool) {
+        self.own_guest = guest;
+    }
+
+    pub fn own_guest(&self) -> bool {
+        self.own_guest
+    }
+
+    /// The seats of the people here who are not signed in.
+    pub fn guest_seats(&self) -> Vec<u8> {
+        self.humans
+            .iter()
+            .filter(|h| if h.host { self.own_guest } else { self.transport.guest(h.peer) })
+            .map(|h| h.id)
+            .collect()
     }
 
     pub fn lobby_view(&self) -> LobbyView {
@@ -1253,6 +1280,12 @@ impl HostAuthority {
     // ─── Output ─────────────────────────────────────────────────────────
 
     fn flush(&mut self) {
+        let guests = self.guest_seats();
+        if self.guest_seats != guests || (self.lobby_dirty && !guests.is_empty()) {
+            // Ahead of the roster, so a guest's seat is never drawn unmarked.
+            self.broadcast(&ToClient::NotSignedIn { seats: guests.clone() });
+            self.guest_seats = guests;
+        }
         if std::mem::take(&mut self.lobby_dirty) {
             let v = self.lobby_view();
             self.broadcast(&ToClient::Lobby(v));

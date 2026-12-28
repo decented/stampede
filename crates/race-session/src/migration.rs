@@ -42,6 +42,7 @@ pub use standby::{
 };
 #[path = "migration/lobby.rs"]
 mod lobby;
+pub(crate) use lobby::is_lan_ip;
 pub use super::migration_wire as wire;
 pub use lobby::{
     thaw_lobby, ArmedHost, ArmingState, ClientArming, HostArming, ACTIVATION_WINDOW_MS,
@@ -175,6 +176,9 @@ impl HostTransport for CaptureTransport {
     }
     fn rtt_ms(&self, peer: PeerKey) -> Option<u32> {
         self.0.lock().unwrap().rtts.get(&peer).copied().flatten()
+    }
+    fn guest(&self, _: PeerKey) -> bool {
+        false
     }
     fn shutdown(&mut self) {
         self.0.lock().unwrap().push(Effect::Shutdown);

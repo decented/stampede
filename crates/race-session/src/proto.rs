@@ -123,6 +123,18 @@ pub enum ToClient {
     /// time or points (appended last: variant index 11; older clients drop it
     /// and see an unplaced racer last).
     Left { racer: u8, finished: bool },
+    /// The seats of people who are not signed in, sent whenever that changes
+    /// and with every roster while there are any (appended last: variant index
+    /// 12). Older clients drop it and show those seats with no note. It says
+    /// how to label a seat and nothing more: it is the host's word.
+    NotSignedIn {
+        #[serde(deserialize_with = "bounded_seats")]
+        seats: Vec<u8>,
+    },
+}
+
+fn bounded_seats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    fray_session::checkpoint::bounded_vec::<_, u8, MAX_SEATS>(d)
 }
 
 /// The pair a `stampede://keep/<host key>/<secret>` invite link carries: the
@@ -732,9 +744,65 @@ pub fn sanitize_name(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// A name as others may see it. Anyone may type any name, so nothing in it may
+/// pass for a mark of the game's own: no ticks, badges, medals, seals or other
+/// symbols, no emoji variation selector and nothing invisible that reorders or
+/// hides text. Letters of every script stay, and so do ordinary emoji. For
+/// drawing only: names go over the wire, and are kept by a host, as typed.
+pub fn shown_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars().filter(|c| !c.is_control()) {
+        // Persian and the Indic scripts spell with these two, after a letter or its mark.
+        let joiner = matches!(c, '\u{200C}' | '\u{200D}');
+        let after_letter = out.chars().next_back().is_some_and(|p| ('\u{300}'..'\u{1F000}').contains(&p) && !misleading(p));
+        if if joiner { after_letter } else { !misleading(c) } {
+            out.push(c);
+        }
+    }
+    let out = out.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200C}' | '\u{200D}'));
+    if out.is_empty() { "Player".into() } else { out.to_string() }
+}
+
+fn misleading(c: char) -> bool {
+    matches!(c,
+        // Invisible, reordering or blank.
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FFA0}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFF0}'..='\u{FFFD}' | '\u{E0000}'..='\u{E0FFF}'
+        // (c), (R), service and trade marks, and enclosing marks.
+        | '\u{A9}' | '\u{AE}' | '\u{2117}' | '\u{2120}' | '\u{2122}' | '\u{20D0}'..='\u{20FF}'
+        // Arrows, maths (the root sign reads as a tick), technical, circled
+        // letters, shapes, stars, dingbats, braille and more arrows.
+        | '\u{2190}'..='\u{2BFF}'
+        // Circled and squared East Asian signs.
+        | '\u{3004}' | '\u{3012}' | '\u{3020}' | '\u{3036}' | '\u{3200}'..='\u{33FF}'
+        // Private use: whatever a font draws there.
+        | '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}'
+        // Aegean signs (one is a tick), squared and circled letters, flags.
+        | '\u{10100}'..='\u{1013F}' | '\u{1F100}'..='\u{1F2FF}'
+        // Medals, ribbons, crowns, seals, name badges, locks, keys, coloured
+        // circles, tick boxes, shields and identity cards.
+        | '\u{1F396}' | '\u{1F397}' | '\u{1F3C5}' | '\u{1F3C6}' | '\u{1F3F5}' | '\u{1F3F7}' | '\u{1F451}'
+        | '\u{1F4AE}' | '\u{1F4AF}' | '\u{1F4DB}' | '\u{1F50F}'..='\u{1F513}' | '\u{1F518}' | '\u{1F52F}'..='\u{1F53D}'
+        | '\u{1F5F8}'..='\u{1F5F9}' | '\u{1F6E1}' | '\u{1F780}'..='\u{1F7FF}' | '\u{1F947}'..='\u{1F949}' | '\u{1FAAA}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_name_has_no_ticks_or_badges_and_keeps_every_script() {
+        for tick in ["\u{2713}", "\u{2714}\u{FE0F}", "\u{2705}", "\u{2611}", "\u{221A}", "\u{1F5F8}", "\u{10102}", "\u{24D8}", "\u{2605}", "\u{1F6E1}", "\u{1F396}", "\u{1F535}", "\u{1F197}", "\u{32A3}", "\u{F8FF}", "\u{AE}", "\u{202E}", "\u{200B}", "\u{200D}", "\u{E0041}"] {
+            assert_eq!(shown_name(&format!("Ada {tick}")), "Ada", "{tick:?}");
+            assert_eq!(shown_name(&format!("{tick}Ada")), "Ada", "{tick:?}");
+            assert_eq!(shown_name(tick), "Player", "{tick:?}");
+        }
+        for name in ["Ada", "O'Neil-9", "Zoë Ångström", "Łukasz", "Ελένη", "Борис", "אורי", "محمد", "می\u{200C}خواهم", "क्\u{200D}ष देवी", "สมชาย", "ပြည်", "ኢትዮጵያ", "さくら 々", "小明", "한지민", "Ostrich \u{1F9A9}"] {
+            assert_eq!(shown_name(name), name);
+        }
+    }
     use race_core::{BotLevel, Item, RaceConfig, World};
 
     /// A snapshot as full as it gets: 8 racers, many eggs and cacti with

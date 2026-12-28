@@ -9,8 +9,8 @@ name: Stampede
 summary: Laser-eyed ostrich racing
 description: |
   An arcade kart racer starring laser-eyed ostriches. Race solo or with friends
-  nearby or online, no accounts and no ads. Native Rust, no game engine, and
-  your own Nostr identity when you want one.
+  on the same Wi-Fi with no account, or online with My Signet. No ads. Native
+  Rust, no game engine.
 license: MIT
 website: https://github.com/decented/stampede
 tags: [game, racing, multiplayer, nostr]

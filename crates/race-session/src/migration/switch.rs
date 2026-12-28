@@ -61,7 +61,7 @@ use super::{
 };
 use crate::host::HostAuthority;
 use crate::net::{
-    join_player_route, join_standby_route, PinnedJoin, PinnedJoinPoll, QuicClient, QuicHost,
+    join_player_route, join_standby_route, rejoin_nearby, PinnedJoin, PinnedJoinPoll, QuicClient, QuicHost,
 };
 use crate::proto::ToClientMigration;
 use crate::transport::{
@@ -233,7 +233,7 @@ impl HostSwitch {
             .map(|h| RosterHuman {
                 player: u64::from(h.id) + 1,
                 peer: h.peer,
-                name: h.name.clone(),
+                name: crate::proto::shown_name(&h.name),
                 left: false,
                 straggler: false,
             })
@@ -864,11 +864,13 @@ pub struct ClientSwitch {
 /// join at the device's own join address with the token from `Switch`; if
 /// that join fails before it connects, one more join at the same address
 /// with the token the device joined with (skipped when the two are equal).
-/// It never dials any other address.
+/// It never dials any other address. The room was found nearby, so its host
+/// may have lost its approval since: it is then known by its key.
 struct FallbackRejoin {
     link: QuicClient,
     /// The second join, until the first connects or fails.
     next: Option<(NetConfig, Identity, SocketAddr, String)>,
+    host_key: [u8; 32],
 }
 
 impl FallbackRejoin {
@@ -878,11 +880,12 @@ impl FallbackRejoin {
         addr: SocketAddr,
         switch_token: String,
         join_token: String,
+        host_key: [u8; 32],
     ) -> Self {
-        let link = QuicClient::new(decented_net::join_addr(cfg, identity, addr, &switch_token));
+        let link = rejoin_nearby(cfg, identity, addr, &switch_token, host_key);
         let next =
             (join_token != switch_token).then(|| (cfg.clone(), identity.clone(), addr, join_token));
-        Self { link, next }
+        Self { link, next, host_key }
     }
 }
 
@@ -900,8 +903,7 @@ impl ClientTransport for FallbackRejoin {
                          retrying with the join token"
                     );
                     self.link.close();
-                    self.link =
-                        QuicClient::new(decented_net::join_addr(&cfg, &identity, addr, &token));
+                    self.link = rejoin_nearby(&cfg, &identity, addr, &token, self.host_key);
                     Some(ClientNetEvent::Progress("Rejoining the lobby".into()))
                 }
                 None => Some(ClientNetEvent::Failed(why)),
@@ -1159,6 +1161,7 @@ impl ClientSwitch {
                     addr,
                     hex(&self.verified.token),
                     join_token,
+                    self.verified.descriptor.root.host,
                 );
                 self.client = Some(client.rejoin(Box::new(rejoin)));
                 if self.sender.is_some() {
