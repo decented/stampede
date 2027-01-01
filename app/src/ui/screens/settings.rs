@@ -312,7 +312,7 @@ impl Screen for SettingsScreen {
             let portrait = common::Layout::new(safe).portrait;
             let cw = if portrait { body.width() } else { (body.width() - gap) / 2.0 };
             // The two panels keep their natural height; the cards follow below, and the page scrolls.
-            let panel_h = body.height().min(262.0);
+            let panel_h = if tilt_selected { body.height().min(278.0) } else { body.height().min(262.0) };
             let relays_h = settings_cards::relays_height(relays.len(), relay_notice.is_some());
             let upd_h = settings_cards::updates_height(ui.painter(), cw, &upd);
             let cards_h = relays_h.max(upd_h + GAP + settings_cards::more_games_height());
@@ -339,13 +339,13 @@ impl Screen for SettingsScreen {
             let sy = vec2(0.0, -scroll);
             let left = Rect::from_min_size(body.min + sy, vec2(cw, panel_h));
             let right = Rect::from_min_size((if portrait { pos2(body.left(), body.top() + panel_h + GAP) } else { pos2(body.left() + cw + gap, body.top()) }) + sy, vec2(cw, panel_h));
-            let rh = 44.0;
+            let (rh, rgap) = if tilt_selected { (((panel_h - 20.0 - 5.0 * 3.0) / 6.0).floor().min(44.0), 3.0) } else { (44.0, 4.0) };
             let label_w = 118.0;
 
             // a row's label and hairline; returns the control rect
             let row = |p: &egui::Painter, panel: Rect, i: usize, label: &str, sub: Option<&str>| -> Rect {
                 let inner = panel.shrink2(vec2(16.0, 10.0));
-                let r = Rect::from_min_size(pos2(inner.left(), inner.top() + i as f32 * (rh + 4.0)), vec2(inner.width(), rh));
+                let r = Rect::from_min_size(pos2(inner.left(), inner.top() + i as f32 * (rh + rgap)), vec2(inner.width(), rh));
                 if sub.is_some() {
                     p.text(pos2(r.left(), r.center().y - 7.0), Align2::LEFT_CENTER, label, theme::ui_bold(14.0), theme::TEXT);
                     p.text(pos2(r.left(), r.center().y + 9.0), Align2::LEFT_CENTER, sub.unwrap_or(""), theme::ui_medium(10.5), theme::TEXT_DIM);
@@ -353,7 +353,7 @@ impl Screen for SettingsScreen {
                     p.text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, label, theme::ui_bold(14.0), theme::TEXT);
                 }
                 if i > 0 {
-                    p.hline((r.left())..=(r.right()), r.top() - 2.0, Stroke::new(1.0_f32, rgba(255, 255, 255, 0.07)));
+                    p.hline((r.left())..=(r.right()), r.top() - rgap * 0.5, Stroke::new(1.0_f32, rgba(255, 255, 255, 0.07)));
                 }
                 Rect::from_min_max(pos2(r.left() + label_w, r.top() + 4.0), pos2(r.right(), r.bottom() - 4.0))
             };
@@ -500,8 +500,16 @@ impl Screen for SettingsScreen {
                         ctx.profile.left_handed = v;
                         dirty = true;
                     }
+                    let c = row(&p, panel, 4, "Reduced motion", Some("Less camera shake and zoom"));
+                    let mut v = ctx.profile.reduced_motion;
+                    let r = Rect::from_min_max(pos2(panel.left() + 16.0, c.top() - 4.0), pos2(panel.right() - 16.0, c.bottom() + 4.0));
+                    if widgets::toggle(ui, r, "set-reduced-motion", &mut v).changed() && !keypad_open {
+                        feedback::tap(ctx);
+                        ctx.profile.reduced_motion = v;
+                        dirty = true;
+                    }
                     if tilt_selected {
-                        let c = row(&p, panel, 4, "Tilt sensitivity", None);
+                        let c = row(&p, panel, 5, "Tilt sensitivity", None);
                         let mut v = (ctx.profile.tilt_sensitivity - 0.5) / 1.5;
                         let sl = Rect::from_min_max(pos2(c.left() - 6.0, c.top() - 4.0), pos2(c.right() - 44.0, c.bottom() + 4.0));
                         if widgets::slider(ui, sl, "set-tilt-sensitivity", &mut v).changed() && !keypad_open {

@@ -104,6 +104,10 @@ impl RaceSource for NetRace {
         Some(self.you)
     }
 
+    fn racer_kits(&self) -> [Option<[u8; 5]>; 8] {
+        self.slot.with(|s| s.me().race_kits()).unwrap_or([None; 8])
+    }
+
     fn advance(&mut self, dt: f32, input: &mut dyn FnMut() -> Input) -> u32 {
         let mut i = input();
         let hands_off = self.hands_off;

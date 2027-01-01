@@ -38,6 +38,12 @@ pub fn render_sfx(sfx: Sfx) -> Vec<f32> {
         Sfx::MenuSelect => menu_select(),
         Sfx::Laugh => laugh(),
         Sfx::Trump => trump(),
+        Sfx::RugDrop => rug_drop(),
+        Sfx::PrinterWhir => printer_whir(),
+        Sfx::OrangePill => orange_pill(),
+        Sfx::Cake => cake(),
+        Sfx::ThreatWarn => threat_warn(),
+        Sfx::Glide => glide(),
     };
     declick(&mut b, 0.0004, 0.012);
     normalize(&mut b, 0.9);
@@ -597,6 +603,92 @@ fn coin() -> Vec<f32> {
 pub fn coin_pitch(chain: u32) -> f32 {
     const STEPS: [f32; 8] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0, 14.0, 16.0];
     2f32.powf(STEPS[(chain as usize).min(STEPS.len() - 1)] / 12.0)
+}
+
+// ---- playful items, threats & wing glide --------------------------------------
+
+fn rug_drop() -> Vec<f32> {
+    let mut rng = Rng::new(971);
+    let mut ph = Ph(0.0);
+    let mut cloth: Vec<f32> = gen(0.32, |t, _| {
+        let crack = (-t * 28.0).fe() * (1.0 - (-t * 800.0).fe());
+        let ripple = 0.55 + 0.45 * fsin(46.0 * t);
+        rng.signed() * crack * ripple
+    });
+    lowpass(&mut cloth, 1800.0);
+    highpass(&mut cloth, 180.0);
+    gen(0.32, |t, i| {
+        let f = 58.0 + 115.0 * (-t * 32.0).fe();
+        let thump = (TAU * ph.adv(f)).fs() * (-t * 14.0).fe() * (1.0 - (-t * 900.0).fe());
+        softclip(thump * 1.4) + cloth[i] * 1.3
+    })
+}
+
+fn printer_whir() -> Vec<f32> {
+    let mut rng = Rng::new(972);
+    let mut ph = Ph(0.0);
+    let mut paper: Vec<f32> = gen(0.45, |t, _| {
+        let burst = (t * 22.0).fract();
+        let tick = if burst < 0.45 { 1.0 } else { 0.35 };
+        rng.signed() * tick * adsr(t, 0.35, 0.01, 0.1, 0.85, 0.10)
+    });
+    highpass(&mut paper, 1100.0);
+    lowpass(&mut paper, 5200.0);
+    gen(0.45, |t, i| {
+        let f = 220.0 + 95.0 * (1.0 - (-t * 14.0).fe()) + 35.0 * fsin(28.0 * t);
+        let p = ph.adv(f);
+        let motor = (saw(p, f / SR) * 0.5 + pulse(p, f / SR, 0.3) * 0.4) * adsr(t, 0.34, 0.01, 0.1, 0.7, 0.11);
+        motor * 0.65 + paper[i] * 0.9
+    })
+}
+
+fn orange_pill() -> Vec<f32> {
+    let mut rng = Rng::new(973);
+    gen(0.48, |t, _| {
+        let a = bell(t, 0.0, 440.0, 7.5);
+        let b = bell(t, 0.06, 659.25, 7.0);
+        let c = bell(t, 0.12, 880.0, 6.0);
+        let shimmer = (TAU * (1318.5 + 16.0 * fsin(7.0 * t)) * t).fs() * (-t * 5.0).fe() * (1.0 - (-t * 40.0).fe()) * 0.35;
+        a * 0.75 + b * 0.85 + c + shimmer + 0.08 * noise_burst(&mut rng, t, 0.12, 65.0)
+    })
+}
+
+fn cake() -> Vec<f32> {
+    let mut ph = Ph(0.0);
+    gen(0.40, |t, _| {
+        let f = 260.0 + 420.0 * (1.0 - (-t * 45.0).fe());
+        let pop = (TAU * ph.adv(f)).fs() * (-t * 28.0).fe() * (1.0 - (-t * 1200.0).fe());
+        let notes = bell(t, 0.03, 523.25, 13.0) + bell(t, 0.10, 659.25, 12.0) + bell(t, 0.17, 783.99, 10.0);
+        pop * 0.7 + notes * 0.85
+    })
+}
+
+fn threat_warn() -> Vec<f32> {
+    gen(0.24, |t, _| {
+        let pip = |t0: f32, f: f32| -> f32 {
+            let dt = t - t0;
+            if dt < 0.0 || dt > 0.09 {
+                0.0
+            } else {
+                let env = (1.0 - (-dt * 1200.0).fe()) * (-dt * 34.0).fe();
+                let w = TAU * f * dt;
+                (w.fs() + 0.35 * (2.0 * w).fs()) * env
+            }
+        };
+        pip(0.0, 932.3) + pip(0.105, 1174.7)
+    })
+}
+
+fn glide() -> Vec<f32> {
+    let mut rng = Rng::new(974);
+    let mut bp = Svf::new(420.0, 1.3);
+    gen(0.36, |t, _| {
+        let cut = 380.0 + 950.0 * (t / 0.36).min(1.0);
+        bp.set(cut, 1.4);
+        let (_, band, _) = bp.tick(rng.signed());
+        let env = (1.0 - (-t * 24.0).fe()) * (1.0 - ((t - 0.14).max(0.0) / 0.22).clamp(0.0, 1.0));
+        band * env * 1.8
+    })
 }
 
 // ---- loops -------------------------------------------------------------------------

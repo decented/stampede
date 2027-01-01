@@ -7,6 +7,7 @@ use crate::MusicTrack;
 use std::f32::consts::TAU;
 
 pub const RACE_BPM: f32 = 150.0;
+pub const RACE_NIGHT_BPM: f32 = 152.0;
 pub const MENU_BPM: f32 = 90.0;
 pub const BARS: usize = 8;
 const STEPS_PER_BAR: usize = 16;
@@ -16,6 +17,7 @@ pub fn render_music(track: MusicTrack) -> Vec<f32> {
     match track {
         MusicTrack::Menu => menu(),
         MusicTrack::Race => race(),
+        MusicTrack::RaceNight => race_night(),
     }
 }
 
@@ -24,6 +26,7 @@ pub fn loop_len(track: MusicTrack) -> usize {
     let bpm = match track {
         MusicTrack::Menu => MENU_BPM,
         MusicTrack::Race => RACE_BPM,
+        MusicTrack::RaceNight => RACE_NIGHT_BPM,
     };
     step_len(bpm) * STEPS_PER_BAR * BARS
 }
@@ -263,6 +266,117 @@ fn race() -> Vec<f32> {
 /// Spread a stab chord: second half of the tune sits an octave higher.
 fn bar_voicing(base: &[f32; 3], high: bool) -> Vec<f32> {
     base.iter().map(|m| if high { m + 12.0 } else { *m }).collect()
+}
+
+/// Driving night and Cup 2 race loop in D minor at 152 BPM (seamless 8 bars).
+fn race_night() -> Vec<f32> {
+    let step = step_len(RACE_NIGHT_BPM);
+    let total = step * STEPS_PER_BAR * BARS;
+    let bar = step * STEPS_PER_BAR;
+    let step_s = step as f32 / SR;
+
+    // Dm - Bb - C - A progressions with lifted voicings on bars 5-8.
+    let roots = [38.0f32, 34.0, 36.0, 33.0];
+    let stabs: [[f32; 3]; 4] = [
+        [62.0, 65.0, 69.0],
+        [58.0, 62.0, 65.0],
+        [60.0, 64.0, 67.0],
+        [57.0, 61.0, 64.0],
+    ];
+    let (kick_s, clap_s, hat_c, hat_o, crash_s) = (
+        kick(1.2),
+        clap(19),
+        hat(0.045, 95.0, 17),
+        hat(0.22, 18.0, 18),
+        crash(),
+    );
+
+    let mut drums = vec![0.0f32; total];
+    let mut kicks = Vec::new();
+    for b in 0..BARS {
+        let base = b * bar;
+        for s in 0..STEPS_PER_BAR {
+            let at = base + s * step;
+            let fill = (b == 3 || b == 7) && s >= 12;
+            if s % 4 == 0 {
+                add_wrapped(&mut drums, at, &kick_s, 0.95);
+                kicks.push(at);
+            } else if s == 14 && b % 2 == 0 {
+                add_wrapped(&mut drums, at, &kick_s, 0.65);
+                kicks.push(at);
+            }
+            if (s == 4 || s == 12) && !fill {
+                add_wrapped(&mut drums, at, &clap_s, 0.66);
+            }
+            if fill {
+                add_wrapped(&mut drums, at, &clap_s, 0.4 + 0.12 * (s - 12) as f32);
+            } else if s % 4 == 2 {
+                add_wrapped(&mut drums, at, &hat_o, 0.28);
+            } else {
+                add_wrapped(&mut drums, at, &hat_c, if s % 2 == 0 { 0.20 } else { 0.14 });
+            }
+        }
+        if b % 4 == 0 {
+            add_wrapped(&mut drums, base, &crash_s, 0.20);
+        }
+    }
+    let duck = duck_curve(total, &kicks, 0.65, 0.10);
+
+    // Driving eighth-note synth bass with octave flicks.
+    let mut bass = vec![0.0f32; total];
+    for b in 0..BARS {
+        let r = roots[b % 4];
+        for s in (0..16).step_by(2) {
+            let off = match s {
+                6 | 14 => 12.0,
+                12 => 7.0,
+                _ => 0.0,
+            };
+            let note = bass_note(mtof(r + off), step_s * 1.45);
+            add_wrapped(&mut bass, b * bar + s * step, &note, 0.42);
+        }
+    }
+
+    // Crisp off-beat arpeggio + chord pulse.
+    let mut arp = vec![0.0f32; total];
+    for b in 0..BARS {
+        let chord = bar_voicing(&stabs[b % 4], b >= 4);
+        let hit = stab_chord(&chord, step_s * 1.3);
+        for s in [0usize, 3, 6, 10, 12] {
+            add_wrapped(&mut arp, b * bar + s * step, &hit, if s == 0 { 0.24 } else { 0.20 });
+        }
+    }
+
+    // Night theme lead (D minor / Phrygian turnaround).
+    let a_sec: [&[Note]; 4] = [
+        &[(0, 2.0, 74.0), (2, 2.0, 77.0), (4, 2.0, 81.0), (6, 2.0, 79.0), (8, 3.0, 77.0), (11, 1.0, 76.0), (12, 4.0, 74.0)],
+        &[(0, 2.0, 70.0), (2, 2.0, 74.0), (4, 2.0, 77.0), (6, 2.0, 74.0), (8, 4.0, 79.0), (12, 4.0, 77.0)],
+        &[(0, 2.0, 72.0), (2, 2.0, 76.0), (4, 2.0, 79.0), (6, 2.0, 77.0), (8, 3.0, 76.0), (11, 1.0, 74.0), (12, 4.0, 72.0)],
+        &[(0, 2.0, 69.0), (2, 2.0, 73.0), (4, 2.0, 76.0), (6, 2.0, 79.0), (8, 4.0, 81.0), (12, 4.0, 76.0)],
+    ];
+    let b_sec: [&[Note]; 4] = [
+        &[(0, 2.0, 86.0), (2, 2.0, 84.0), (4, 2.0, 81.0), (6, 2.0, 84.0), (8, 4.0, 86.0), (12, 2.0, 88.0), (14, 2.0, 89.0)],
+        &[(0, 2.0, 89.0), (2, 2.0, 86.0), (4, 2.0, 82.0), (6, 2.0, 86.0), (8, 4.0, 89.0), (12, 4.0, 84.0)],
+        &[(0, 2.0, 88.0), (2, 2.0, 84.0), (4, 2.0, 79.0), (6, 2.0, 84.0), (8, 4.0, 88.0), (12, 4.0, 86.0)],
+        &[(0, 2.0, 85.0), (2, 2.0, 81.0), (4, 2.0, 85.0), (6, 2.0, 88.0), (8, 2.0, 85.0), (10, 2.0, 81.0), (12, 4.0, 88.0)],
+    ];
+    let mut lead = vec![0.0f32; total];
+    for b in 0..BARS {
+        let notes = if b < 4 { a_sec[b] } else { b_sec[b - 4] };
+        for &(s, len, m) in notes {
+            let note = lead_note(mtof(m), len * step_s * 0.9, if b < 4 { 0.25 } else { 0.75 });
+            add_wrapped(&mut lead, b * bar + s * step, &note, 0.38);
+        }
+    }
+    echo_circular(&mut lead, step * 3, 0.45, 3, 0.38);
+
+    let mut out = vec![0.0f32; total];
+    for i in 0..total {
+        let x = drums[i] * 0.85 + (bass[i] * 0.92 + arp[i]) * duck[i] + lead[i] * (0.58 + 0.42 * duck[i]);
+        out[i] = softclip(x * 1.15);
+    }
+    normalize(&mut out, 0.85);
+    out
 }
 
 // ---- menu ------------------------------------------------------------------------

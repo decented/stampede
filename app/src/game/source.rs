@@ -61,6 +61,10 @@ pub trait RaceSource {
     fn give_local_item(&mut self, _item: Item, _uses: u8) {}
     /// Local cosmetic selection; online selections arrive from the host.
     fn set_attire(&mut self, _attire: [u8; 3]) {}
+    /// Synced Nostrich kit choices per racer index (online rooms only).
+    fn racer_kits(&self) -> [Option<[u8; 5]>; 8] {
+        [None; 8]
+    }
     /// Time Trial: record the local racer's run as a ghost (call before the first `advance`).
     fn record_ghost(&mut self, _on: bool) {}
     /// The local racer's finished run, once (None unless recording and finished).

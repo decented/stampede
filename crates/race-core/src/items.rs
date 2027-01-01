@@ -153,7 +153,7 @@ pub(crate) fn bounded_queue<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ve
 }
 
 /// The rolls the odds table can give, column order of [`ITEM_ODDS`].
-pub const ITEM_ROLLS: [ItemRoll; 8] = [
+pub const ITEM_ROLLS: [ItemRoll; 9] = [
     ItemRoll {
         item: Item::MegaLaser,
         uses: 1,
@@ -180,21 +180,20 @@ pub const ITEM_ROLLS: [ItemRoll; 8] = [
         uses: 1,
     },
     ItemRoll { item: Item::Rose, uses: 1 },
+    ItemRoll { item: Item::Shield, uses: 1 },
 ];
 
 // Roll tuning. Everything that shapes the odds lives in this block.
 
-/// Percentages for Laser Eyes, Rug, Laptop, Orange Pill, Whisk, Cake, Printer
-/// and Rose, one row per [`odds_bucket`] (front to back). These are the base
-/// weights; the gap factors below then scale them for the racer actually
-/// rolling. The Cake's weight was halved (its share handed to the others in
-/// proportion, the Scrambler's fixed at three), because it took power-ups too
-/// often for the racers it was used on.
-pub const ITEM_ODDS: [[u16; 8]; 4] = [
-    [7, 34, 7, 16, 3, 20, 13, 0],
-    [18, 17, 12, 17, 3, 12, 17, 4],
-    [18, 9, 17, 20, 3, 8, 16, 9],
-    [15, 2, 22, 27, 3, 2, 21, 8],
+/// Percentages for Laser Eyes, Rug, Laptop, Orange Pill, Whisk, Cake, Printer,
+/// Rose and HODL Shield, one row per [`odds_bucket`] (front to back). These are
+/// the base weights; the gap factors below then scale them for the racer
+/// actually rolling.
+pub const ITEM_ODDS: [[u16; 9]; 4] = [
+    [7, 26, 7, 14, 3, 18, 11, 0, 14],
+    [17, 15, 11, 16, 3, 11, 16, 4, 7],
+    [18, 9, 17, 19, 3, 8, 15, 8, 3],
+    [15, 2, 22, 27, 3, 2, 21, 8, 0],
 ];
 
 /// How far ahead (m) the Printer can pick a target: the auto-aim range in
@@ -293,6 +292,13 @@ pub fn gap_factor(roll: usize, gaps: &RollGaps) -> f32 {
                 0.0
             }
         }
+        Item::Shield => {
+            if gaps.ahead.is_some() || gaps.behind.is_some() {
+                1.0
+            } else {
+                0.0
+            }
+        }
         _ => 1.0,
     }
 }
@@ -302,7 +308,7 @@ pub fn gap_factor(roll: usize, gaps: &RollGaps) -> f32 {
 pub fn roll_item<R: Rng>(rng: &mut R, place: u8, n: usize, gaps: RollGaps) -> ItemRoll {
     let row = &ITEM_ODDS[odds_bucket(place, n)];
     // Integer thousandths keep the draw exact and portable.
-    let mut weights = [0u32; 8];
+    let mut weights = [0u32; ITEM_ROLLS.len()];
 
     for (i, w) in weights.iter_mut().enumerate() {
         *w = (row[i] as f32 * gap_factor(i, &gaps) * 1000.0).round() as u32;

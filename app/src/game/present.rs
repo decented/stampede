@@ -15,6 +15,13 @@ struct RacerFx {
     lean: f32,
     pitch: f32,
     tuck: f32,
+    /// 0..1 wing-glide blend, eased smoothly.
+    glide: f32,
+    /// Peak downward speed reached while airborne, for touchdown compression.
+    peak_fall_vy: f32,
+    /// 0..1 remaining landing crouch impulse.
+    landing_squash: f32,
+    prev_on_ground: bool,
     /// 0..1 Sonic leg wheel, eased (in over 0.12 s, out over 0.25 s).
     wheel: f32,
     ready: bool,
@@ -189,10 +196,28 @@ impl Presenter {
                     lean: lean_t,
                     pitch: pitch_t,
                     tuck: tuck_t,
+                    prev_on_ground: r.on_ground,
                     ready: true,
                     ..Default::default()
                 };
             }
+            if !r.on_ground {
+                f.peak_fall_vy = f.peak_fall_vy.max((-r.vel.y).max(0.0));
+            } else if !f.prev_on_ground || (r.landing_t > 0.25 && f.landing_squash <= 0.01) {
+                let s = ((f.peak_fall_vy - 2.0) / 14.0).clamp(0.28, 1.0);
+                f.landing_squash = f.landing_squash.max(s);
+                f.peak_fall_vy = 0.0;
+            }
+            f.prev_on_ground = r.on_ground;
+            f.landing_squash = (f.landing_squash - dt / 0.22).max(0.0);
+            let glide_on = r.gliding
+                || (!r.on_ground
+                    && r.vel.y < -0.5
+                    && r.vel.y > -7.0
+                    && r.air_t > 0.25
+                    && !r.trick_pending
+                    && r.stun_t <= 0.0);
+            f.glide = ease_to(f.glide, if glide_on { 1.0 } else { 0.0 }, 12.0, dt);
             f.lean = ease_to(f.lean, lean_t, 10.0, dt);
             f.pitch = ease_to(f.pitch, pitch_t, 8.0, dt);
             f.tuck = ease_to(f.tuck, tuck_t, 14.0, dt);
@@ -275,6 +300,8 @@ impl Presenter {
             pose.speed = lerp(p.speed, r.speed, a);
             pose.airborne = !r.on_ground;
             pose.tuck = f.tuck;
+            pose.gliding = f.glide;
+            pose.landing_squash = (f.landing_squash * std::f32::consts::PI).sin().max(0.0);
             pose.bash = lerp(p.bash_anim, r.bash_anim, a);
             pose.look_back = if r.laser.firing || r.mega_t > 0.0 { 0.0 } else { lerp(p.look_back, r.look_back, a) };
             pose.laser_on = r.laser.firing && r.stun_t <= 0.0;
@@ -324,8 +351,14 @@ impl Presenter {
         for (i, c) in v.loose_coins.iter().enumerate() {
             sc.coins.push(CoinInst { pos: c.pos, spin: t * 4.0 + i as f32 * 0.9, visible: true });
         }
+        let local_pos_tell = v.racers.get(local).map(|r| r.pos);
         for tg in v.targets.iter().filter(|t| near(t.pos, 220.0)) {
-            sc.targets.push(TargetInst { pos: tg.pos, alive: tg.alive, hit_flash: 0.0 });
+            let is_bad = tg.bad ^ (v.play.scramble > 0.0);
+            let bad_tell = match (is_bad, local_pos_tell) {
+                (true, Some(lp)) => ((34.0 - (tg.pos - lp).length()) / 16.0).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            sc.targets.push(TargetInst { pos: tg.pos, alive: tg.alive, hit_flash: 0.0, bad_tell });
         }
         // Eggs (extrapolated back from the latest tick so they move smoothly) and cacti.
         for p in v.projectiles {

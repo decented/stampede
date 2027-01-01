@@ -897,17 +897,20 @@ fn disconnect_mid_race_turns_the_seat_into_a_bot_and_the_race_completes() {
 
     // The bot drives Bob's racer on (the race is not emptied)...
     assert!(net.run_until(5, 8 * 60_000, |n| n.host.phase() == HostPhase::Results), "race must complete");
+    // Snapshot world results at finish time before `run_for` advances unfinished bots.
+    let mut sim = {
+        let w = net.host.world().unwrap();
+        assert!(w.racers[a].finished_at.is_some());
+        assert!(w.racers[bob_racer].finished_at.is_some(), "the bot finished Bob's race");
+        crate::view::results_from_world(w)
+    };
     net.run_for(5, 2000);
-    let w = net.host.world().unwrap();
-    assert!(w.racers[a].finished_at.is_some());
-    assert!(w.racers[bob_racer].finished_at.is_some(), "the bot finished Bob's race");
     // ...but its result is not Bob's: Bob is Left, last, with no time or
     // points, and everyone who was behind the bot moves up a place.
     let res = net.host.results().unwrap();
     let last = res.rows.last().unwrap();
     assert_eq!(last.racer as usize, bob_racer);
     assert_eq!((last.name.as_str(), last.bot, last.time, last.best_lap, last.points), ("Bob", false, None, None, 0));
-    let mut sim = crate::view::results_from_world(w);
     let bot_place = sim.rows.iter().find(|r| r.racer as usize == bob_racer).unwrap().place;
     assert!(bot_place < res.rows.len() as u8, "the bot did not finish last: {sim:?}");
     for row in &res.rows[..res.rows.len() - 1] {
@@ -1983,9 +1986,9 @@ mod keep_pass {
     #[test]
     fn a_session_that_cannot_decode_a_message_stays_in_the_room_and_reads_the_next_one() {
         // What an older app does with a message it does not know. The index is one past
-        // the last variant (`NotSignedIn`, the newest), so it is unknown to this build too; the
+        // the last variant (`Kits`, the newest), so it is unknown to this build too; the
         // assert below proves it rather than trusting a number.
-        let unknown = encode(&ToClient::NotSignedIn { seats: Vec::new() })[0] + 1;
+        let unknown = encode(&ToClient::Kits { kits: Vec::new() })[0] + 1;
         assert!(decode::<ToClient>(&[unknown, 1, 2, 3]).is_none(), "index {unknown} must be beyond the last variant");
         let (clock, t) = LoopClock::manual();
         t.store(100_000, Ordering::Relaxed);
@@ -2013,5 +2016,46 @@ mod keep_pass {
         }
         assert!(peer.is_some());
         assert_eq!(s.phase(), &ClientPhase::Closed("later message read".into()), "the unknown message did not break the link or the ones after it");
+    }
+
+    #[test]
+    fn custom_kit_set_in_lobby_arrives_at_race_start() {
+        let (clock, t) = LoopClock::manual();
+        t.store(100_000, Ordering::Relaxed);
+        let hub = LoopbackHub::new(clock, 1);
+        let mut cfg = HostConfig { bots: 2, laps: 1, seed: 7, auto_start: false, ..HostConfig::default() };
+        cfg.track = TrackId::Savanna;
+        let mut host = HostAuthority::new(Box::new(hub.host()), cfg);
+        let mut s0 = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Host", 0);
+        let mut s1 = ClientSession::new(Box::new(hub.connect(LoopbackConfig::PERFECT)), "Peer", 1);
+        for step in 0..40u64 {
+            let now = 100_000 + step * 20;
+            t.store(now, Ordering::Relaxed);
+            host.update(now);
+            s0.update(now, Input::default());
+            s1.update(now, Input::default());
+        }
+        s0.set_kit([2, 2, 1, 3, 5]);
+        s1.set_kit([4, 0, 2, 1, 7]);
+        for step in 40..80u64 {
+            let now = 100_000 + step * 20;
+            t.store(now, Ordering::Relaxed);
+            host.update(now);
+            s0.update(now, Input::default());
+            s1.update(now, Input::default());
+        }
+        assert!(host.start_race(100_000 + 80 * 20));
+        for step in 80..120u64 {
+            let now = 100_000 + step * 20;
+            t.store(now, Ordering::Relaxed);
+            host.update(now);
+            s0.update(now, Input::default());
+            s1.update(now, Input::default());
+        }
+        assert_eq!(s0.race_kits()[0], Some([2, 2, 1, 3, 5]));
+        assert_eq!(s0.race_kits()[1], Some([4, 0, 2, 1, 7]));
+        assert_eq!(s1.race_kits()[0], Some([2, 2, 1, 3, 5]));
+        assert_eq!(s1.race_kits()[1], Some([4, 0, 2, 1, 7]));
+        assert_eq!(s0.race_kits()[2], None);
     }
 }

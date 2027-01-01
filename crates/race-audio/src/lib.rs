@@ -65,11 +65,23 @@ pub enum Sfx {
     Laugh,
     /// Laser Trump: a comic raspberry rolling into a rising laser zap.
     Trump,
+    /// Rug Pull placed: cloth snap and low thump.
+    RugDrop,
+    /// Money Printer active: rapid mechanical paper-feed burr.
+    PrinterWhir,
+    /// Orange Pill activated: warm resonant octave shimmer.
+    OrangePill,
+    /// Shared Cake / party prank trigger: playful bouncy pop.
+    Cake,
+    /// Incoming threat warning pip.
+    ThreatWarn,
+    /// Wing glide spread: soft airy feather whoosh.
+    Glide,
 }
 
 impl Sfx {
     /// Every effect, in discriminant order.
-    pub const ALL: [Sfx; 29] = [
+    pub const ALL: [Sfx; 35] = [
         Sfx::Jump,
         Sfx::Land,
         Sfx::Boost,
@@ -99,6 +111,12 @@ impl Sfx {
         Sfx::MenuSelect,
         Sfx::Laugh,
         Sfx::Trump,
+        Sfx::RugDrop,
+        Sfx::PrinterWhir,
+        Sfx::OrangePill,
+        Sfx::Cake,
+        Sfx::ThreatWarn,
+        Sfx::Glide,
     ];
 
     /// File-name-friendly name (used by the WAV renderer).
@@ -133,6 +151,12 @@ impl Sfx {
             Sfx::MenuSelect => "menu_select",
             Sfx::Laugh => "laugh",
             Sfx::Trump => "trump",
+            Sfx::RugDrop => "rug_drop",
+            Sfx::PrinterWhir => "printer_whir",
+            Sfx::OrangePill => "orange_pill",
+            Sfx::Cake => "cake",
+            Sfx::ThreatWarn => "threat_warn",
+            Sfx::Glide => "glide",
         }
     }
 
@@ -164,6 +188,12 @@ impl Sfx {
             Sfx::MenuTap | Sfx::MenuBack | Sfx::MenuSelect => 0.55,
             Sfx::Laugh => 0.65,
             Sfx::Trump => 0.85,
+            Sfx::RugDrop => 0.75,
+            Sfx::PrinterWhir => 0.70,
+            Sfx::OrangePill => 0.72,
+            Sfx::Cake => 0.68,
+            Sfx::ThreatWarn => 0.62,
+            Sfx::Glide => 0.55,
         }
     }
 
@@ -210,22 +240,25 @@ impl LoopId {
     }
 }
 
-/// The two music loops.
+/// The music loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MusicTrack {
     /// Laid-back menu groove, 90 bpm.
     Menu,
     /// Driving race theme, 150 bpm.
     Race,
+    /// Night and Cup 2 driving synth theme, 152 bpm.
+    RaceNight,
 }
 
 impl MusicTrack {
-    pub const ALL: [MusicTrack; 2] = [MusicTrack::Menu, MusicTrack::Race];
+    pub const ALL: [MusicTrack; 3] = [MusicTrack::Menu, MusicTrack::Race, MusicTrack::RaceNight];
 
     pub fn name(self) -> &'static str {
         match self {
             MusicTrack::Menu => "menu",
             MusicTrack::Race => "race",
+            MusicTrack::RaceNight => "race_night",
         }
     }
 
@@ -233,6 +266,7 @@ impl MusicTrack {
         match self {
             MusicTrack::Menu => 1,
             MusicTrack::Race => 2,
+            MusicTrack::RaceNight => 3,
         }
     }
 }
@@ -255,6 +289,7 @@ struct Shared {
     paused: AtomicBool,
     suspended: AtomicBool,
     track: AtomicU32,
+    music_rate: AtomicU32,
     loop_gain: [AtomicU32; LoopId::COUNT],
     loop_pitch: [AtomicU32; LoopId::COUNT],
 }
@@ -270,6 +305,7 @@ impl Shared {
             paused: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             track: AtomicU32::new(0),
+            music_rate: one(),
             loop_gain: [z(), z(), z(), z()],
             loop_pitch: [one(), one(), one(), one()],
         }
@@ -296,6 +332,7 @@ impl Bank {
 struct MusicBank {
     menu: OnceLock<Arc<[f32]>>,
     race: OnceLock<Arc<[f32]>>,
+    race_night: OnceLock<Arc<[f32]>>,
 }
 
 impl MusicBank {
@@ -303,6 +340,7 @@ impl MusicBank {
         match id {
             1 => Some(&self.menu),
             2 => Some(&self.race),
+            3 => Some(&self.race_night),
             _ => None,
         }
     }
@@ -332,18 +370,22 @@ struct LoopVoice {
 struct Slot {
     id: u32,
     buf: Option<Arc<[f32]>>,
-    pos: usize,
+    pos: f64,
     gain: f32,
 }
 
 impl Slot {
-    fn read(&mut self) -> f32 {
+    fn read(&mut self, rate: f32) -> f32 {
         match &self.buf {
             Some(b) if !b.is_empty() => {
-                let s = b[self.pos];
-                self.pos += 1;
-                if self.pos >= b.len() {
-                    self.pos = 0;
+                let len = b.len();
+                let i = (self.pos as usize) % len;
+                let f = (self.pos - self.pos.floor()) as f32;
+                let next = if i + 1 >= len { 0 } else { i + 1 };
+                let s = b[i] * (1.0 - f) + b[next] * f;
+                self.pos += rate as f64;
+                if self.pos >= len as f64 {
+                    self.pos -= len as f64;
                 }
                 s
             }
@@ -367,6 +409,7 @@ pub struct Mixer {
     master: f32,
     music: f32,
     sfx: f32,
+    music_rate: f32,
     pause: f32,
     tick: u32,
 }
@@ -383,6 +426,7 @@ impl Mixer {
             master: load(&shared.master),
             music: load(&shared.music),
             sfx: load(&shared.sfx),
+            music_rate: load(&shared.music_rate),
             pause: 0.0,
             tick: 0,
             shared,
@@ -401,7 +445,7 @@ impl Mixer {
         if target != self.cur.id {
             // The outgoing track fades from wherever it had got to.
             self.prev = std::mem::take(&mut self.cur);
-            self.cur = Slot { id: target, buf: None, pos: 0, gain: 0.0 };
+            self.cur = Slot { id: target, buf: None, pos: 0.0, gain: 0.0 };
         }
         if self.cur.id != 0 && self.cur.buf.is_none() {
             self.cur.buf = self.music_bank.get(self.cur.id);
@@ -474,6 +518,7 @@ impl Mixer {
         }
 
         // Music with an equal-power crossfade.
+        self.music_rate += (load(&self.shared.music_rate) - self.music_rate) * 0.0002;
         let step = 1.0 / (MUSIC_FADE_SECS * dsp::SR);
         let mut mus = 0.0;
         if self.prev.id != 0 {
@@ -481,12 +526,12 @@ impl Mixer {
             if self.prev.gain <= 0.0 {
                 self.prev = Slot::default();
             } else {
-                mus += self.prev.read() * self.prev.gain.sqrt();
+                mus += self.prev.read(self.music_rate) * self.prev.gain.sqrt();
             }
         }
         if self.cur.id != 0 && self.cur.buf.is_some() {
             self.cur.gain = (self.cur.gain + step).min(1.0);
-            mus += self.cur.read() * self.cur.gain.sqrt();
+            mus += self.cur.read(self.music_rate) * self.cur.gain.sqrt();
         }
         // Pausing ducks the music rather than stopping it.
         let mus = mus * (1.0 - 0.6 * self.pause);
@@ -613,6 +658,11 @@ impl Audio {
     /// music. Setting the track that is already playing does nothing.
     pub fn set_music(&self, track: Option<MusicTrack>) {
         self.shared.track.store(track.map_or(0, MusicTrack::id), Ordering::Relaxed);
+    }
+
+    /// Adjust music playback tempo and pitch ratio smoothly (1.0 = normal, clamped 0.5..=1.5).
+    pub fn set_music_rate(&self, rate: f32) {
+        store(&self.shared.music_rate, rate.clamp(0.5, 1.5));
     }
 
     /// Master, music and sound-effect volumes, each 0..1.

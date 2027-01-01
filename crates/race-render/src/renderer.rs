@@ -1076,6 +1076,18 @@ impl Renderer {
                     glows.push(ParticleInst { a: [e.x, e.y, e.z, 0.55], b: [0.0, 1.0, KIND_GLOW, 0.0], c: [1.0, 0.08, 0.04, 0.9] });
                 }
             }
+            if p.gliding > 0.35 && !p.hide_head {
+                let (sy, cy) = (p.yaw + p.visual_yaw).sin_cos();
+                let right = Vec3::new(-cy, 0.0, sy);
+                for side in [-1.0f32, 1.0] {
+                    let tip = p.pos + right * (side * 0.72 * sc) + Vec3::Y * (1.35 * sc);
+                    glows.push(ParticleInst {
+                        a: [tip.x, tip.y, tip.z, 0.55 * p.gliding],
+                        b: [0.0, 1.0, KIND_GLOW, 0.0],
+                        c: [1.0, 0.85, 0.45, 0.42 * p.gliding],
+                    });
+                }
+            }
         }
         for rug in &scene.rugs {
             for part in crate::riders::rug(rug, time) {
@@ -1129,12 +1141,20 @@ impl Renderer {
             if !t.alive {
                 continue;
             }
+            let tell = t.bad_tell.clamp(0.0, 1.0);
             let bob = (time * 2.2 + t.pos.x * 0.7).sin() * 0.035;
-            let m = Mat4::from_translation(t.pos + Vec3::Y * bob) * Mat4::from_rotation_y(time * 0.3 + t.pos.z) * Mat4::from_scale(Vec3::splat(0.48));
-            let gold = lin4([1.0, 0.78, 0.22], 0.0);
+            let wobble = tell * 0.14 * (time * 26.0 + t.pos.x * 3.1).sin();
+            let m = Mat4::from_translation(t.pos + Vec3::Y * bob)
+                * Mat4::from_rotation_y(time * 0.3 + t.pos.z)
+                * Mat4::from_rotation_z(wobble)
+                * Mat4::from_scale(Vec3::splat(0.48));
+            let col = crate::color::lerp3([1.0, 0.78, 0.22], [0.68, 0.84, 0.16], tell);
+            let gold = lin4(col, 0.0);
             buckets[MeshId::TargetEgg as usize].push(inst(m, gold, white));
             let pulse = 0.8 + 0.2 * (time * 5.0 + t.pos.x).sin();
-            glows.push(ParticleInst { a: [t.pos.x, t.pos.y + bob, t.pos.z, 1.0 * pulse], b: [0.0, 1.0, KIND_GLOW, 0.0], c: [1.0, 0.5, 0.08, 0.34] });
+            let g_col = crate::color::lerp3([1.0, 0.5, 0.08], [0.50, 0.80, 0.10], tell);
+            let g_alpha = 0.34 - 0.10 * tell;
+            glows.push(ParticleInst { a: [t.pos.x, t.pos.y + bob, t.pos.z, 1.0 * pulse], b: [0.0, 1.0, KIND_GLOW, 0.0], c: [g_col[0], g_col[1], g_col[2], g_alpha] });
             shadow(&mut shadows, t.pos, 0.4, 1.0, 0.0, 0.4);
         }
         // Eggs.

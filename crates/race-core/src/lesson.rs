@@ -81,10 +81,10 @@ impl LessonId {
         match self {
             LessonId::RunSteer => "Drag the left pad to steer",
             LessonId::DriftBoost => "Steer + hold Drift for a second, then let go",
-            LessonId::Jump => "Tap Jump just before a log",
+            LessonId::Jump => "Tap Jump before logs · hold in midair to glide",
             LessonId::LaserEyes => "Aim straight at a rival and hold Laser. Watch the heat ring",
             LessonId::HeadBash => "Tap Bash or flick toward them",
-            LessonId::CoinsItems => "Run into eggs for items, tap Item to use",
+            LessonId::CoinsItems => "Grab golden eggs for items · dodge wobbly bad eggs",
         }
     }
 

@@ -452,6 +452,8 @@ impl Screen for LobbyScreen {
             ctx.say(SEATED_AS_GUEST);
         }
         let attire = crate::ui::progress::attire(ctx.profile, ctx.profile.character);
+        let k = ctx.profile.kit;
+        let kit = [k.head, k.eyes, k.neck, k.cloth, k.colour];
         let (want_char, sent) = (ctx.profile.character.min(7), self.sent_char);
         let autoready = crate::dev::var_set("STAMPEDE_AUTOREADY") && self.t > 1.0;
         let mut now_sent = sent;
@@ -459,7 +461,10 @@ impl Screen for LobbyScreen {
             .online
             .with(|s| {
                 s.pump(Input::default());
-                s.client_command(move |client| client.set_attire(attire));
+                s.client_command(move |client| {
+                    client.set_attire(attire);
+                    client.set_kit(kit);
+                });
                 if sample {
                     s.ready_guests();
                 }

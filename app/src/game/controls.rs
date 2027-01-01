@@ -14,6 +14,8 @@ const PAD_DEAD: f32 = 5.0;
 pub const SLOP: f32 = 8.0;
 /// Jump is a big thumb target, nearly Drift's size.
 pub const JUMP_R: f32 = 44.0;
+/// Input buffer window (seconds) so slightly early Jump/Mount taps still catch landing or ostrich reach.
+const JUMP_BUFFER_SECS: f32 = 0.12;
 /// Two empty-space fingers on the free half look back after this long.
 const AUX_HOLD: f32 = 0.15;
 
@@ -178,6 +180,8 @@ pub struct Controller {
     pad_knob: Option<Pos2>,
     aux_t: f32,
     latch_jump: bool,
+    jump_buf_t: f32,
+    suppress_jump_hold: bool,
     latch_item: bool,
     latch_bash: bool,
     rev: bool,
@@ -201,6 +205,8 @@ impl Default for Controller {
             pad_knob: None,
             aux_t: 0.0,
             latch_jump: false,
+            jump_buf_t: 0.0,
+            suppress_jump_hold: false,
             latch_item: false,
             latch_bash: false,
             rev: false,
@@ -236,6 +242,8 @@ impl Controller {
         self.reclaim_skip = self.claims.iter().filter(|(_, c)| *c == Claim::Btn(Btn::Pause)).map(|(id, _)| *id).collect();
         self.reclaim = true;
         self.latch_jump = false;
+        self.jump_buf_t = 0.0;
+        self.suppress_jump_hold = false;
         self.latch_item = false;
         self.latch_bash = false;
         self.rev = false;
@@ -275,6 +283,7 @@ impl Controller {
     #[allow(clippy::too_many_arguments)]
     pub fn update(&mut self, dt: f32, _now: f64, touches: &Touches, keys: &Keys, layout: &Layout, cfg: Config, _adj: Adjacent, countdown_left: Option<f32>, start_window: f32) -> Out {
         let mut out = Out::default();
+        self.jump_buf_t = (self.jump_buf_t - dt).max(0.0);
         // Claims of fingers that lifted go away.
         self.claims.retain(|(id, _)| touches.get(*id).is_some());
         if self.pad_center.is_some() && !self.claims.iter().any(|(_, c)| *c == Claim::Pad) {
@@ -304,7 +313,10 @@ impl Controller {
                     self.claims.push((t.id, Claim::Btn(b)));
                 }
                 match b {
-                    Btn::Jump => self.latch_jump = true,
+                    Btn::Jump => {
+                        self.latch_jump = true;
+                        self.jump_buf_t = JUMP_BUFFER_SECS;
+                    }
                     Btn::Item => self.latch_item = true,
                     Btn::Bash => {},
                     Btn::Pause => out.pause = true,
@@ -342,6 +354,7 @@ impl Controller {
         let phone = crate::joystick::poll();
         if phone.pressed & 1 != 0 || kp(&[KeyCode::Space]) {
             self.latch_jump = true;
+            self.jump_buf_t = JUMP_BUFFER_SECS;
         }
         if phone.pressed & 4 != 0 || kp(&[KeyCode::KeyK]) {
             self.latch_item = true;
@@ -415,11 +428,30 @@ impl Controller {
         out
     }
 
+    /// Consumes any buffered fresh Jump/Mount press once the racer can act.
+    /// `suppress_until_ready` clears held jump on ticks right before ready so a
+    /// brief hold/tap gets a clean rising edge in `race-core` without breaking glide.
+    pub fn arm_jump_buffer(&mut self, can_trigger: bool, suppress_until_ready: bool) {
+        self.suppress_jump_hold = false;
+        if self.jump_buf_t > 0.0 {
+            if can_trigger {
+                self.latch_jump = true;
+                self.jump_buf_t = 0.0;
+            } else if suppress_until_ready {
+                self.suppress_jump_hold = true;
+                self.latch_jump = false;
+            }
+        }
+    }
+
     /// The input for one 60 Hz tick. Taps (jump, item, bash) are delivered as
     /// a pulse on the first tick after they happened, even if the finger is
     /// already up.
     pub fn next_tick_input(&mut self) -> Input {
         let mut i = self.held;
+        if self.suppress_jump_hold {
+            i.jump = false;
+        }
         if std::mem::take(&mut self.latch_jump) {
             i.jump = true;
         }
@@ -903,5 +935,64 @@ mod tests {
     fn adjacent_rule() {
         let a = adjacent_sides([(2.0, 1.0), (-8.0, 0.0), (1.0, 20.0)]);
         assert!(a.right && !a.left);
+    }
+
+    #[test]
+    fn jump_buffer_fires_when_ready_expires_after_window_and_never_retriggers_on_hold() {
+        let mut r = Rig::new(false);
+        let jump_pos = r.l.circle(Btn::Jump).unwrap().c;
+        // Tap Jump slightly before landing (not ready yet).
+        r.t.touch(1, TouchPhase::Started, jump_pos);
+        r.frame();
+        let _ = r.c.next_tick_input();
+        r.t.touch(1, TouchPhase::Ended, jump_pos);
+        for _ in 0..4 {
+            r.frame();
+            r.c.arm_jump_buffer(false, false);
+            assert!(!r.c.next_tick_input().jump);
+        }
+        // Within ~120 ms it triggers cleanly once ready.
+        r.frame();
+        r.c.arm_jump_buffer(true, false);
+        assert!(r.c.next_tick_input().jump, "buffered jump should fire when landing");
+        assert!(!r.c.next_tick_input().jump, "consumed once fired");
+
+        // A tap older than 120 ms expires.
+        r.t.touch(2, TouchPhase::Started, jump_pos);
+        r.frame();
+        let _ = r.c.next_tick_input();
+        r.t.touch(2, TouchPhase::Ended, jump_pos);
+        for _ in 0..9 {
+            r.frame();
+            r.c.arm_jump_buffer(false, false);
+        }
+        r.c.arm_jump_buffer(true, false);
+        assert!(!r.c.next_tick_input().jump, "stale buffer expires");
+
+        // Continuously holding Jump (glide) must never arm another buffer after landing.
+        r.k.key(KeyCode::Space, true);
+        r.frame();
+        let _ = r.c.next_tick_input();
+        for _ in 0..9 {
+            r.frame();
+            r.c.arm_jump_buffer(false, true);
+        }
+        r.frame();
+        r.c.arm_jump_buffer(true, false);
+        // `held.jump` stays true while held, but `jump_buf_t` itself did not re-latch.
+        assert_eq!(r.c.jump_buf_t, 0.0);
+        r.k.key(KeyCode::Space, false);
+        r.frame();
+        let _ = r.c.next_tick_input();
+
+        // A tap 1 tick early is suppressed so its rising edge lands on the ready tick.
+        r.t.touch(3, TouchPhase::Started, jump_pos);
+        r.frame();
+        r.c.arm_jump_buffer(false, true);
+        assert!(!r.c.next_tick_input().jump, "early edge suppressed until ready");
+        r.t.touch(3, TouchPhase::Ended, jump_pos);
+        r.frame();
+        r.c.arm_jump_buffer(true, false);
+        assert!(r.c.next_tick_input().jump, "suppressed early tap fires fresh edge once ready");
     }
 }

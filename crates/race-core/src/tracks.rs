@@ -220,6 +220,11 @@ fn savanna() -> TrackDef {
             s: g[5] + 30.0,
             count: 5,
         },
+        Feature::BoostPad {
+            s: g[5] + 75.0,
+            lateral: -10.0,
+            len: 7.0,
+        },
         coins(g[5] + 90.0, -5.0, 6),
         coins(g[6] + 10.0, 0.0, 4),
         Feature::BoostPad {
@@ -322,6 +327,11 @@ fn dune() -> TrackDef {
         Feature::TargetRow {
             s: g[4] + 80.0,
             count: 5,
+        },
+        Feature::BoostPad {
+            s: g[5] + 20.0,
+            lateral: -9.8,
+            len: 7.0,
         },
         coins(g[5] + 25.0, -4.0, 5),
         coins(g[6] + 40.0, 3.0, 5),

@@ -26,7 +26,11 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 
 fn encode(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let x = max(c, vec3<f32>(0.0));
+    let t = vec3<f32>(0.72);
+    let over = max(x - t, vec3<f32>(0.0));
+    let mapped = min(x, t) + (vec3<f32>(1.0) - t) * (over / (over + (vec3<f32>(1.0) - t)));
+    return pow(mapped, vec3<f32>(1.0 / 2.2));
 }
 
 fn fog_factor(dist: f32) -> f32 {

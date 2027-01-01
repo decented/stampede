@@ -282,3 +282,19 @@ fn trump_is_a_raspberry_then_a_rising_zap() {
         crossings(&b[sr * 9 / 10..sr * 11 / 10]) > 2 * crossings(&b[sr / 10..sr / 10 + sr / 5])
     );
 }
+
+#[test]
+fn music_rate_lift_stays_bounded_and_smooth() {
+    let (mut m, _tx, shared, bank) = test_mixer();
+    let tone: Arc<[f32]> = (0..100_000).map(|i| (i as f32 * 0.04).sin() * 0.5).collect::<Vec<_>>().into();
+    bank.race.set(tone).ok();
+    shared.track.store(MusicTrack::Race.id(), Ordering::Relaxed);
+    let _ = (&mut m).take(SAMPLE_RATE as usize).count();
+    let mut audio = Audio::silent();
+    audio.shared = Arc::clone(&shared);
+    audio.set_music_rate(1.07);
+    let out: Vec<f32> = (&mut m).take(SAMPLE_RATE as usize).collect();
+    assert!(out.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max_step < 0.05, "rate lift stepped by {max_step}");
+}

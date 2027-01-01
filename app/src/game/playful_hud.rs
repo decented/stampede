@@ -98,9 +98,11 @@ pub fn draw(
             Color32::from_rgb(120, 240, 160),
         ));
     }
-    // Once per cake, over in 1.5 s.
-    if e.cake_line(race_core::playful::Balance::default().cake_time) {
-        statuses.push(("Cake time!".into(), Color32::from_rgb(255, 226, 186)));
+    if e.cake_eat > 0.0 {
+        statuses.push((
+            format!("CAKE TIME! {:.1}s", e.cake_eat),
+            Color32::from_rgb(255, 226, 186),
+        ));
     }
     if e.note_t > 0.0 {
         match e.note {
@@ -117,12 +119,14 @@ pub fn draw(
         }
     }
     if e.dismount > 0.0 && phase != race_core::RacePhase::Countdown {
-        let label = if e.le_mans {
-            "RUN TO YOUR OSTRICH · JUMP TO MOUNT"
+        let (label, color) = if e.le_mans && r.chase_offset().length() < 3.2 {
+            ("IN RANGE · JUMP TO MOUNT!", theme::MINT)
+        } else if e.le_mans {
+            ("RUN TO YOUR OSTRICH · JUMP TO MOUNT", theme::ACCENT)
         } else {
-            "CHASE YOUR OSTRICH · JUMP TO MOUNT"
+            ("CHASE YOUR OSTRICH · JUMP TO MOUNT", theme::ACCENT)
         };
-        statuses.push((label.into(), theme::ACCENT));
+        statuses.push((label.into(), color));
     }
     if scramble > 0.0 {
         statuses.push(("EGGS SCRAMBLED".into(), theme::ACCENT));

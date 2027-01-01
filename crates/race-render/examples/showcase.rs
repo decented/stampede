@@ -349,7 +349,7 @@ fn base_scene(sim: &Sim, time: f32) -> FrameScene {
     let ts = sref + 84.0;
     for (k, lat) in [-5.0f32, 0.0, 5.0].iter().enumerate() {
         let (p, _, smp) = at_s(&sim.samples, ts, *lat);
-        sc.targets.push(TargetInst { pos: p + smp.up * 2.0, alive: k != 2, hit_flash: if k == 1 { 0.7 } else { 0.0 } });
+        sc.targets.push(TargetInst { pos: p + smp.up * 2.0, alive: k != 2, hit_flash: if k == 1 { 0.7 } else { 0.0 }, bad_tell: 0.0 });
         if k == 2 {
             sc.bursts.push(Burst { kind: BurstKind::TargetShatter, pos: p + smp.up * 2.0, count: 24 });
         }

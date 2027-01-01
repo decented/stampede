@@ -243,6 +243,8 @@ pub struct Profile {
     pub music_volume: f32,
     pub effects_volume: f32,
     pub haptics: bool,
+    /// Damp camera shake and dynamic zoom during races.
+    pub reduced_motion: bool,
     /// The ostrich runs by itself (a Go pedal appears when off).
     pub auto_accelerate: bool,
     pub steer_mode: SteerMode,
@@ -303,6 +305,7 @@ impl Default for Profile {
             music_volume: 0.6,
             effects_volume: 0.9,
             haptics: false, // off by default
+            reduced_motion: false,
             auto_accelerate: true,
             steer_mode: SteerMode::Pad,
             tilt_sensitivity: 1.0,

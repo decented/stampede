@@ -223,6 +223,23 @@ pub struct LessonHud {
     pub limit: Option<f32>,
 }
 
+/// An incoming threat behind the player that warrants a directional HUD tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreatKind {
+    Bill,
+    Egg,
+    Rose,
+    Trump,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Threat {
+    pub kind: ThreatKind,
+    /// Lateral direction in the racer's frame (-1 left, +1 right).
+    pub side: f32,
+    pub urgency: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Countdown {
     /// Riders will run and jump onto their ostriches at GO.
@@ -287,6 +304,14 @@ pub struct Frame {
     pub fade: f32,
     pub magnet: bool,
     pub shield: bool,
+    /// True while wing-gliding downward.
+    pub gliding: bool,
+    /// Brief ramp discovery cue before the player glides for the first time.
+    pub glide_hint: bool,
+    /// Remaining fraction (0..1) of Shared Cake button lockout; 0 when controls are free.
+    pub cake_lock: f32,
+    /// Closest approaching rear threat, if any.
+    pub threat: Option<Threat>,
     /// Pinned against a wall: tell the player the ostrich is backing out.
     pub unstick_hint: bool,
 }
@@ -315,6 +340,13 @@ fn round_button(p: &Painter, c: Circle, press: f32, active: bool, rim: Color32, 
 
 fn small_label(p: &Painter, pos: Pos2, text: &str, size: f32, col: Color32) {
     p.text(pos, Align2::CENTER_CENTER, text, theme::numbers(size), col);
+}
+
+fn cake_lock_overlay(p: &Painter, c: Circle, lock: f32) {
+    if lock > 0.0 {
+        p.circle_filled(c.c, c.r * 0.94, Color32::from_black_alpha(128));
+        icons::radial_timer(p, c.c, c.r * 0.94, lock.clamp(0.0, 1.0), Color32::from_rgb(255, 195, 130));
+    }
 }
 
 pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32) {
@@ -359,8 +391,15 @@ pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32)
         if f.battle.is_none() {
             shadow_text(p, pos2(rx, s.top() + 86.0), Align2::RIGHT_CENTER, &fmt_time(f.time), theme::numbers(22.0), Color32::from_rgb(255, 232, 170));
         }
-        let txt = shadow_text(p, pos2(rx, cy), Align2::RIGHT_CENTER, &format!("{}", f.coins), theme::numbers(19.0), theme::TEXT);
-        icons::bitcoin(p, pos2(txt.left() - 12.0, cy), 9.5);
+        let coin_cap = f.coins >= 10;
+        let num_col = if coin_cap { theme::GOLD } else { theme::TEXT };
+        let txt = shadow_text(p, pos2(rx, cy), Align2::RIGHT_CENTER, &format!("{}", f.coins), theme::numbers(19.0), num_col);
+        let coin_c = pos2(txt.left() - 12.0, cy);
+        if coin_cap {
+            p.circle_filled(coin_c, 13.0, theme::GOLD.gamma_multiply(0.28));
+            shadow_text(p, pos2(coin_c.x - 14.0, cy + 1.0), Align2::RIGHT_CENTER, "MAX", theme::ui_bold(9.5), theme::GOLD);
+        }
+        icons::bitcoin(p, coin_c, 9.5);
     }
     let cy = if f.challenge.is_none() { cy } else { cy - 22.0 };
     if f.magnet {
@@ -469,12 +508,14 @@ pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32)
             let col = TIER_COLORS[(f.drift_tier as usize).min(2)];
             icons::ring_arc(p, c.c, c.r + 7.0, frac, 4.0, col);
         }
+        cake_lock_overlay(p, c, f.cake_lock);
     }
     if let Some(c) = l.circle(Btn::Jump) {
-        round_button(p, c, press(Btn::Jump), ctl.is_held(Btn::Jump), RIM, |cc, r| {
-            icons::glyph(p, "jump", cc + vec2(0.0, -r * 0.12), r * 0.6, Color32::WHITE);
-            small_label(p, cc + vec2(0.0, r * 0.55), "JUMP", 10.5, theme::TEXT);
+        round_button(p, c, press(Btn::Jump), ctl.is_held(Btn::Jump) || f.gliding, if f.gliding { theme::GOLD } else { RIM }, |cc, r| {
+            icons::glyph(p, "jump", cc + vec2(0.0, -r * 0.12), r * 0.6, if f.gliding { theme::GOLD } else { Color32::WHITE });
+            small_label(p, cc + vec2(0.0, r * 0.55), if f.gliding { "GLIDE" } else { "JUMP" }, 10.5, if f.gliding { theme::GOLD } else { theme::TEXT });
         });
+        cake_lock_overlay(p, c, f.cake_lock);
     }
     if let Some(c) = l.circle(Btn::Laser) {
         let hot = if f.overheated { Color32::from_rgb(255, 60, 60) } else { Color32::from_rgb(255, 90, 70) };
@@ -485,6 +526,7 @@ pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32)
         let hc = if f.overheated { Color32::from_rgb(255, 60, 60).gamma_multiply(0.6 + 0.4 * (t * 16.0).sin().abs()) } else { theme::mix(Color32::from_rgb(255, 220, 90), Color32::from_rgb(255, 50, 40), f.heat) };
         p.circle_stroke(c.c, c.r + 6.0, stroke(3.0, Color32::from_black_alpha(90)));
         icons::ring_arc(p, c.c, c.r + 6.0, if f.overheated { 1.0 } else { f.heat }, 4.0, hc);
+        cake_lock_overlay(p, c, f.cake_lock);
     }
     if let Some(c) = l.circle(Btn::Item) {
         let holding = f.item.is_some() || f.roulette.is_some();
@@ -523,6 +565,7 @@ pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32)
                 icons::radial_timer(p, cc, r * 0.94, left, theme::ACCENT);
             }
         });
+        cake_lock_overlay(p, c, f.cake_lock);
     }
     if let Some(c) = l.circle(Btn::Brake) {
         round_button(p, c, press(Btn::Brake), ctl.is_held(Btn::Brake), Color32::from_rgb(255, 120, 110), |cc, r| {
@@ -621,6 +664,35 @@ pub fn draw(p: &Painter, f: &Frame, ctl: &Controller, minimap: &MiniMap, t: f32)
         // The GO! text owns 0.36 for its first moment: the banner (PERFECT START) drops below it.
         let by = if f.go_t.is_some() { 0.56 } else { 0.34 };
         draw_banner(p, pos2(s.center().x, s.top() + s.height() * by), b);
+    }
+    if f.glide_hint && f.threat.is_none() && f.banner.is_none() && f.countdown.is_none() {
+        let gp = pos2(cx, bar.top() - 34.0);
+        p.rect_filled(Rect::from_center_size(gp, vec2(176.0, 22.0)), 11.0, Color32::from_black_alpha(165));
+        p.text(gp, Align2::CENTER_CENTER, "HOLD JUMP TO GLIDE", theme::ui_bold(11.0), theme::MINT);
+    }
+    if let Some(th) = f.threat {
+        let ty = bar.top() - if f.drifting { 46.0 } else { 30.0 };
+        let tx = (cx + th.side.clamp(-1.0, 1.0) * 86.0).clamp(s.left() + 80.0, s.right() - 80.0);
+        let pill = Rect::from_center_size(pos2(tx, ty), vec2(104.0, 26.0));
+        let pulse_a = 0.65 + 0.35 * (t * (10.0 + 10.0 * th.urgency)).sin().abs();
+        let col = Color32::from_rgb(255, 84, 72);
+        p.rect_filled(pill, 13.0, Color32::from_black_alpha(190));
+        p.rect_stroke(pill, 13.0, stroke(2.0, col.gamma_multiply(pulse_a)), egui::StrokeKind::Inside);
+        let (item, label) = match th.kind {
+            ThreatKind::Bill => (Item::MoneyPrinter, "BILL!"),
+            ThreatKind::Egg => (Item::HunterEgg, "EGG!"),
+            ThreatKind::Rose => (Item::Rose, "ROSE!"),
+            ThreatKind::Trump => (Item::LaserTrump, "TRUMP!"),
+        };
+        icons::item(p, item, pos2(pill.left() + 17.0, ty), 10.5, t);
+        p.text(pos2(pill.left() + 31.0, ty), Align2::LEFT_CENTER, label, theme::ui_bold(11.5), Color32::WHITE);
+        let ax = pill.right() - 12.0;
+        let d = th.side.signum();
+        p.add(Shape::convex_polygon(
+            vec![pos2(ax - 4.0, ty - 4.0), pos2(ax + 4.0, ty - 4.0), pos2(ax + d * 2.0, ty + 5.0)],
+            col.gamma_multiply(pulse_a),
+            Stroke::NONE,
+        ));
     }
     if f.fade > 0.0 {
         p.rect_filled(Rect::EVERYTHING, 0.0, Color32::from_black_alpha((f.fade.clamp(0.0, 1.0) * 255.0) as u8));

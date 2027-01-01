@@ -208,6 +208,8 @@ pub struct MotionFx {
     pub respawned: bool,
     /// Laser overheated.
     pub overheated: bool,
+    /// Timed Le Mans mount earned a Perfect Start boost.
+    pub perfect_mount: bool,
     /// Wall hit with this head-on-ness (0 = none).
     pub wall_hit: f32,
 }
@@ -295,6 +297,9 @@ pub struct Racer {
     pub respawn_t: f32,
     /// Landing dust burst time left.
     pub landing_t: f32,
+    /// Actively wing-gliding while falling (not serialized).
+    #[serde(skip)]
+    pub gliding: bool,
     /// Temporary gameplay effects, shared with remote renderers.
     pub effects: crate::playful::Effects,
     /// Purely visual outfit indices: colour, ostrich attire, jockey attire.
@@ -396,6 +401,7 @@ impl Racer {
             trick_pending: false,
             respawn_t: 0.0,
             landing_t: 0.0,
+            gliding: false,
             effects: Default::default(),
             attire: [0; 3],
             coins: 0,
@@ -720,6 +726,7 @@ impl Racer {
             self.respawn_t -= dt;
             self.laser.firing = false;
             self.dust = 0.0;
+            self.gliding = false;
             if self.respawn_t <= 0.0 {
                 self.respawn_t = 0.0;
                 self.respawn(track, t);
@@ -729,8 +736,12 @@ impl Racer {
         }
 
         if self.effects.dismount > 0.0 {
+            self.gliding = false;
             let walking = if eating { Input { jump: false, ..raw_input } } else { raw_input };
-            self.walk_and_chase(&walking, prev.jump, track, dt);
+            if self.walk_and_chase(&walking, prev.jump, track, dt) {
+                self.grant_boost(t.start_boost_time);
+                fx.perfect_mount = true;
+            }
             return fx;
         }
 
@@ -1146,6 +1157,7 @@ impl Racer {
         self.ground_y = g;
 
         if self.on_ground {
+            self.gliding = false;
             let y_ball = y_prev + vy_prev * dt - 0.5 * t.gravity * dt * dt;
             if g >= y_ball - 0.03 {
                 vy = ((g - y_prev) / dt).clamp(-40.0, 40.0);
@@ -1170,6 +1182,7 @@ impl Racer {
                 && self.stun_t <= 0.0
                 && self.effects.tumble <= 0.0
                 && !self.trick_pending;
+            self.gliding = glide;
             vy = if glide {
                 crate::playful::glide_vy(vy, t.gravity, dt)
             } else {
@@ -1183,6 +1196,7 @@ impl Racer {
                 self.pos.y = g;
                 vy = 0.0;
                 self.on_ground = true;
+                self.gliding = false;
                 fx.landed = true;
                 fx.hard_landing = fall > t.hard_landing;
                 self.landing_t = 0.3;
@@ -1199,6 +1213,7 @@ impl Racer {
         if self.pos.y < track.kill_y {
             self.respawn_t = t.respawn_fade;
             self.drift = Drift::default();
+            self.gliding = false;
             fx.fell = true;
         }
 
@@ -1247,7 +1262,7 @@ impl Racer {
         } else {
             0.0
         };
-        self.chase_step(old_pos, &raw_input, track, dt);
+        let _ = self.chase_step(old_pos, &raw_input, track, dt);
         fx
     }
 

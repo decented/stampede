@@ -211,6 +211,18 @@ impl Screen for ResultsScreen {
                 let place = me.as_ref().map(|m| m.place).unwrap_or(0);
                 let headline = if place == 1 { "You won!".to_string() } else if place > 0 { format!("{} place", ordinal(place)) } else { "Results".to_string() };
                 widgets::heading(&p, pos2(inner.left(), inner.top() + 17.0), Align2::LEFT_CENTER, &headline, 30.0, if place == 1 { theme::GOLD } else { theme::TEXT });
+                if results.len() > 1 {
+                    if let Some(mt) = me.as_ref().and_then(|m| m.time_s) {
+                        let gap = if place == 1 {
+                            results.iter().filter(|r| r.place >= 2).filter_map(|r| r.time_s).reduce(f32::min).map(|s2| (format!("-{:.2}s ahead of 2nd", (s2 - mt).max(0.0)), theme::MINT))
+                        } else {
+                            results.iter().find(|r| r.place == 1).and_then(|r| r.time_s).map(|s1| (format!("+{:.2}s behind 1st", (mt - s1).max(0.0)), theme::SAND))
+                        };
+                        if let Some((txt, col)) = gap {
+                            p.text(pos2(inner.left() + 2.0, inner.top() + if compact { 46.0 } else { 36.0 }), Align2::LEFT_CENTER, txt, theme::ui_bold(11.0), col);
+                        }
+                    }
+                }
                 let info = tracks::info(launch.config.track);
                 let mode = match launch.kind {
                     RaceKind::TimeTrial => "Time Trial",
@@ -472,7 +484,10 @@ impl GpScreen {
         let rounds = tracks.len();
         let next = common::next_round(&out.launch, totals);
         let me = out.results.iter().find(|r| r.is_local).cloned();
-        let (mut played, earn) = (Played::of_outcome(&out), Earn::of_outcome(&out, 0, 0));
+        let (mut played, mut earn) = (Played::of_outcome(&out), Earn::of_outcome(&out, 0, 0));
+        if round + 1 >= rounds && rows.iter().any(|r| r.is_local && r.new_rank == 0) {
+            earn = earn.with_cup(progress::cup_of(&tracks));
+        }
         // The race screen already saved the cup result: carry it, do not count it again.
         let recorded = out.gp_recorded.is_some();
         if out.gp_recorded.is_some_and(|g| g.won) {
@@ -947,5 +962,17 @@ mod tests {
         let tt = common::time_trial_launch(&profile, TrackId::Savanna, 3);
         assert_eq!(tt.config.racers.len(), 1);
         assert_eq!(tt.config.mode, race_core::RaceMode::TimeTrial);
+    }
+
+    #[test]
+    fn final_grand_prix_win_awards_cup_bonus() {
+        let mut o = sample_outcome(SampleKind::Gp(3));
+        // Put local seat (0) well in front so total points win overall.
+        if let RaceKind::GrandPrix { points, .. } = &mut o.launch.kind {
+            points[0] = 200;
+        }
+        let g = GpScreen::new(o);
+        assert_eq!(g.earn.bonus, crate::ui::progress::CUP_PAY[0]);
+        assert_eq!(g.earn.bonus_kind, 4);
     }
 }

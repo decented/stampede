@@ -216,7 +216,8 @@ impl Assets {
     /// [`Self::pose`] with the leg swing factor given (`None`: from the speed).
     fn pose_swing(&self, p: &OstrichPose, time: f32, pose: &mut Pose, tmp: &mut Pose, world: &mut Vec<Mat4>, swing: Option<f32>) -> Mat4 {
         let b = crate::ostrich::body_motion(p);
-        let model = b.root * Mat4::from_scale(Vec3::splat(SCALE));
+        let sq_scale = Vec3::new(1.0 + 0.06 * b.squat, 1.0 - 0.14 * b.squat, 1.0 + 0.04 * b.squat);
+        let model = b.root * Mat4::from_scale(sq_scale * SCALE);
         let dur = |c: Option<usize>| c.map_or(1.0, |c| self.bird.clips[c].duration.max(1e-3));
         // Idle, desynchronised per rider; Run over it by speed; Jump over both by the tuck.
         let idle_t = (time + p.rider as f32 * 0.61).rem_euclid(dur(self.idle));
@@ -244,9 +245,10 @@ impl Assets {
             }
         }
         // Speed lean: the body pitches about the hips; the thighs keep the legs where the clip put them.
-        self.turn(pose, n.body, Vec3::X, b.pitch);
+        let body_pitch = b.pitch + 0.08 * b.squat - 0.08 * b.gliding;
+        self.turn(pose, n.body, Vec3::X, body_pitch);
         for &t in &n.thigh {
-            self.turn(pose, t, Vec3::X, -b.pitch);
+            self.turn(pose, t, Vec3::X, -b.pitch - 0.08 * b.squat + 0.18 * b.gliding);
         }
         // The neck reaches forward with speed above the rider's hands, and bows
         // from its base for a bash; the head stays level.

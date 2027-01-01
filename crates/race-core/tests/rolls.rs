@@ -10,9 +10,9 @@ fn col(item: Item) -> usize {
 
 /// Rolls `draws` times with a fresh seeded rng and returns how often each
 /// column of `ITEM_ROLLS` came up, as a fraction.
-fn shares(place: u8, n: usize, gaps: RollGaps, draws: u32) -> [f32; 8] {
+fn shares(place: u8, n: usize, gaps: RollGaps, draws: u32) -> [f32; ITEM_ROLLS.len()] {
     let mut rng = Pcg32::seed_from_u64(0x57A3_9EDE);
-    let mut counts = [0u32; 8];
+    let mut counts = [0u32; ITEM_ROLLS.len()];
     for _ in 0..draws {
         let roll = roll_item(&mut rng, place, n, gaps);
         counts[col(roll.item)] += 1;
@@ -88,9 +88,10 @@ fn the_leader_never_rolls_laser_eyes_or_the_printer_and_pills_are_halved() {
     let s = shares(1, 8, gaps, 20_000);
     assert_eq!(s[col(Item::MegaLaser)], 0.0);
     assert_eq!(s[col(Item::MoneyPrinter)], 0.0);
-    // Front bucket weights: Rug 34, Hack 7, Pill 16 x 0.5, Scrambler 3, Cake 20.
-    let total = 34.0 + 7.0 + 8.0 + 3.0 + 20.0;
-    assert!((s[col(Item::OrangePill)] - 8.0 / total).abs() < 0.015);
+    // Front bucket weights: Rug 26, Hack 7, Pill 14 x 0.5, Scrambler 3, Cake 18, Shield 14.
+    let total = 26.0 + 7.0 + 7.0 + 3.0 + 18.0 + 14.0;
+    assert!((s[col(Item::OrangePill)] - 7.0 / total).abs() < 0.015);
+    assert!((s[col(Item::Shield)] - 14.0 / total).abs() < 0.015);
 }
 
 #[test]
@@ -138,11 +139,11 @@ fn a_racer_far_behind_everyone_never_rolls_a_ranged_weapon() {
 #[test]
 fn pack_position_rolls_sit_near_expectation() {
     // Bucket 2, 20 m either side, coins about: Laser 18, Rug 9, Hack 17,
-    // Pill 20 x (1 + 0.5 x 20/60), Scrambler 3, Cake 8, Printer 16, Rose 9.
-    let w = [18.0, 9.0, 17.0, 20.0 * (1.0 + 0.5 / 3.0), 3.0, 8.0, 16.0, 9.0];
+    // Pill 19 x (1 + 0.5 x 20/60), Scrambler 3, Cake 8, Printer 15, Rose 8, Shield 3.
+    let w = [18.0, 9.0, 17.0, 19.0 * (1.0 + 0.5 / 3.0), 3.0, 8.0, 15.0, 8.0, 3.0];
     let total: f32 = w.iter().sum();
     let s = shares(5, 8, open_field(), 20_000);
-    for i in 0..8 {
+    for i in 0..ITEM_ROLLS.len() {
         assert!((s[i] - w[i] / total).abs() < 0.015, "column {i}: {} vs {}", s[i], w[i] / total);
     }
 }
@@ -151,8 +152,8 @@ fn pack_position_rolls_sit_near_expectation() {
 fn straggler_rolls_sit_near_expectation() {
     // Bucket 3, 100 m behind the next racer, nobody behind: Laser 15 x 1/3,
     // Rug 0, Hack 22, Pill 27 x 1.5, Scrambler 3, Cake 2, Printer 21 x (2 - 100/55),
-    // Rose 8.
-    let w = [15.0 / 3.0, 0.0, 22.0, 40.5, 3.0, 2.0, 21.0 * (2.0 - 100.0 / 55.0), 8.0];
+    // Rose 8, Shield 0.
+    let w = [15.0 / 3.0, 0.0, 22.0, 40.5, 3.0, 2.0, 21.0 * (2.0 - 100.0 / 55.0), 8.0, 0.0];
     let total: f32 = w.iter().sum();
     let gaps = RollGaps {
         ahead: Some(100.0),
@@ -160,8 +161,7 @@ fn straggler_rolls_sit_near_expectation() {
         others_hold_coins: true,
     };
     let s = shares(8, 8, gaps, 20_000);
-    for i in 0..8 {
-
+    for i in 0..ITEM_ROLLS.len() {
         assert!((s[i] - w[i] / total).abs() < 0.015, "column {i}: {} vs {}", s[i], w[i] / total);
     }
 }
@@ -178,23 +178,14 @@ fn the_same_seed_and_inputs_give_the_same_rolls() {
 }
 
 #[test]
-fn the_cake_has_half_the_weight_it_had_and_each_row_still_adds_up() {
-    let cake = col(Item::SharedCake);
-    // Was 40, 24, 16 and 5 (the last rounds down).
-    let now: Vec<u16> = ITEM_ODDS.iter().map(|row| row[cake]).collect();
-    assert_eq!(now, [20, 12, 8, 2]);
-    // Nothing else lost weight to make room, bar the Rose's 0 at the front.
-    let old = [
-        [5u16, 25, 5, 12, 3, 40, 10, 0],
-        [15, 15, 10, 15, 3, 24, 15, 3],
-        [16, 8, 16, 18, 3, 16, 15, 8],
-        [15, 2, 21, 26, 3, 5, 20, 8],
-    ];
-    for (row, was) in ITEM_ODDS.iter().zip(old) {
-        for c in 0..8 {
-            if c != cake {
-                assert!(row[c] >= was[c], "column {c} lost weight: {row:?}");
-            }
-        }
-    }
+fn front_runner_rolls_shield_and_last_place_does_not() {
+    let shield = col(Item::Shield);
+    let weights: Vec<u16> = ITEM_ODDS.iter().map(|row| row[shield]).collect();
+    assert_eq!(weights, [14, 7, 3, 0]);
+    let s1 = shares(1, 8, RollGaps { ahead: None, behind: Some(15.0), others_hold_coins: true }, 5_000);
+    assert!(s1[shield] > 0.14);
+    let s8 = shares(8, 8, RollGaps { ahead: Some(40.0), behind: None, others_hold_coins: true }, 5_000);
+    assert_eq!(s8[shield], 0.0);
+    let solo = shares(1, 1, RollGaps::default(), 2_000);
+    assert_eq!(solo[shield], 0.0);
 }

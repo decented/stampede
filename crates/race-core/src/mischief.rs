@@ -206,13 +206,14 @@ impl Racer {
     }
 
     /// A loose ostrich walks forward along the road, independently of steering.
+    /// Returns true if a timed Le Mans mount earned a Perfect Start boost.
     pub(crate) fn walk_and_chase(
         &mut self,
         input: &Input,
         previous_jump: bool,
         track: &Track,
         dt: f32,
-    ) {
+    ) -> bool {
         let old = self.pos;
         if !self.effects.le_mans {
             let projection = track.project(self.pos, self.track_idx as usize);
@@ -234,13 +235,14 @@ impl Racer {
         }
         let mut action = *input;
         action.jump &= !previous_jump;
-        self.chase_step(old, &action, track, dt);
+        self.chase_step(old, &action, track, dt)
     }
 
     /// The unseated jockey runs back to the bird by itself; a fresh jump near it mounts.
-    pub(crate) fn chase_step(&mut self, old_pos: Vec3, input: &Input, track: &Track, dt: f32) {
+    /// Returns true when a Le Mans mount was timed cleanly in stride.
+    pub(crate) fn chase_step(&mut self, old_pos: Vec3, input: &Input, track: &Track, dt: f32) -> bool {
         if self.effects.dismount <= 0.0 {
-            return;
+            return false;
         }
         let mut runner = old_pos + self.chase_offset();
         let toward = flat(self.pos - runner);
@@ -270,13 +272,18 @@ impl Racer {
         self.effects.chase_x = offset.x;
         self.effects.chase_z = offset.z;
         if input.jump && offset.length() < 2.0 {
+            let perfect = self.effects.le_mans
+                && offset.length() >= 1.28
+                && self.effects.dismount >= DISMOUNT_TIME - 1.8;
             self.effects.dismount = 0.0;
             self.effects.chase_x = 0.0;
             self.effects.chase_z = 0.0;
             self.effects.chase_yaw = 0.0;
             self.effects.le_mans = false;
             self.effects.remount_guard = REMOUNT_GUARD;
+            return perfect;
         }
+        false
     }
 }
 

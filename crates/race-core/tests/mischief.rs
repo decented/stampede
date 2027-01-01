@@ -958,3 +958,58 @@ fn a_shield_blocks_pepe_but_pepe_still_falls_over_and_laughs() {
     assert!(w.play.frogs[0].tumble > 0.0, "Pepe still falls over");
     assert_eq!(w.play.frogs[0].victim, 1, "and laughs at the shielded racer");
 }
+
+#[test]
+fn le_mans_timed_mount_on_approach_grants_perfect_start_boost() {
+    let mut cfg = RaceConfig::quick(TrackId::Savanna, 1, BotLevel::Normal, 9);
+    cfg.le_mans = true;
+    let mut w = World::with_track(cfg, Arc::new(proving_ground()));
+    while w.phase == RacePhase::Countdown {
+        w.step(&[]);
+    }
+    w.drain_events();
+    let mut mounted = false;
+    for _ in 0..120 {
+        let gap = w.racers[0].chase_offset().length();
+        let jump = gap < 1.9;
+        w.step(&[Input { jump, ..Input::default() }]);
+        if !w.racers[0].effects.le_mans {
+            mounted = true;
+            break;
+        }
+    }
+    assert!(mounted);
+    let ev = w.drain_events();
+    assert!(ev.contains(&Event::StartBoost { racer: 0 }), "timed mount should grant StartBoost: {ev:?}");
+    assert!(w.racers[0].boost_t > 0.9);
+}
+
+#[test]
+fn shield_blocks_rug_and_printer_hits() {
+    let mut w = race(3);
+    w.cfg.mode = RaceMode::Race;
+    // Shield vs RugPull
+    w.play.rugs = vec![mischief::Rug {
+        s: 35.0,
+        owner: 1,
+        rest: 45,
+        ..Default::default()
+    }];
+    place(&mut w, 0, 35.0, 0.0, 12.0);
+    w.racers[0].shield_t = 5.0;
+    w.drain_events();
+    w.step(&[]);
+    let ev = w.drain_events();
+    assert!(ev.iter().any(|e| matches!(e, Event::ShieldBlock { racer: 0, by: Some(1) })));
+    assert_eq!(w.racers[0].effects.dismount, 0.0);
+    assert_eq!(w.racers[0].shield_t, 0.0);
+
+    // Shield vs DollarBill
+    w.racers[0].shield_t = 5.0;
+    bill(&mut w, 2, 0);
+    w.step(&[]);
+    let ev = w.drain_events();
+    assert!(ev.iter().any(|e| matches!(e, Event::ShieldBlock { racer: 0, by: Some(2) })));
+    assert_eq!(w.racers[0].effects.dismount, 0.0);
+    assert_eq!(w.racers[0].shield_t, 0.0);
+}
