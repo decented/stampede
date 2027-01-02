@@ -3287,6 +3287,121 @@ mod tests {
     }
 
     #[test]
+    fn two_simultaneous_mid_race_departures_retire_both_without_addressing_each_other() {
+        use decented_net::migration::*;
+        let mut room = DepartureRoom::new();
+        let racing = stage_queued_batch(
+            &room.visible,
+            &room.primary,
+            &room.root,
+            16,
+            &[],
+            &BTreeMap::new(),
+            |h| {
+                assert!(h.start_race(16));
+                Ok(())
+            },
+        )
+        .unwrap();
+        room.commit(racing);
+        assert_eq!(room.visible.phase(), super::super::HostPhase::Racing);
+        let departed_racers = [room.visible.racer_of(7).unwrap(), room.visible.racer_of(50).unwrap()];
+        let DepartureRoom {
+            root,
+            descriptor,
+            seq,
+            key,
+            survivor,
+            ..
+        } = room;
+        let context = root.context().unwrap();
+        let mut delivery = DeliveryJournal::default();
+        let intents = IntentJournal::default();
+        let mut recovery = Recovery::begin_session(descriptor, seq, &key, 0).unwrap();
+        let tls = [4; 32];
+        let challenge = recovery
+            .challenge(1, tls, 43, survivor.public_key().to_bytes(), &key, 0)
+            .unwrap();
+        let proof = ResumeProof::sign(
+            &root,
+            &challenge,
+            tls,
+            delivery.applied(),
+            intents.tail(),
+            1,
+            &survivor,
+        )
+        .unwrap();
+        recovery.accept(1, tls, &proof, 0).unwrap();
+        for now in (50..250).step_by(50) {
+            recovery.poll(now).unwrap();
+        }
+        recovery.seal(250).unwrap();
+        recover_security(&mut recovery, &key, 250).unwrap();
+        let mut control = 2;
+        let mut now = 250;
+        let mut departed = false;
+        while recovery.phase() != RecoveryPhase::Ready {
+            assert!(control < 10, "recovery stalled in {:?}", recovery.phase());
+            for record in recovery.replay().unwrap() {
+                if record.output.recipient == 43 {
+                    delivery
+                        .apply_certified(&context, 43, &record, |_| Ok(()))
+                        .unwrap();
+                }
+            }
+            recovery
+                .acknowledge_outputs(43, delivery.applied())
+                .unwrap();
+            recovery.commit_delivery_acks(&key).unwrap();
+            recovery.begin_round().unwrap();
+            let round = recovery.issue_input_round(43, tls, &key, now).unwrap();
+            let cut = PlayerControl::seal_round(
+                &root,
+                recovery.promotion(),
+                &round,
+                tls,
+                &delivery,
+                &intents,
+                control,
+                &survivor,
+            )
+            .unwrap();
+            recovery.accept_input_cut(&cut, tls, now).unwrap();
+            control += 1;
+            now += 10;
+            if recovery.phase() == RecoveryPhase::Departures {
+                let mut absent = recovery.absent().unwrap();
+                absent.sort();
+                assert_eq!(absent, vec![8, LEAVER]);
+                recover_departures(&mut recovery, &key, now).unwrap();
+                departed = true;
+            }
+        }
+        assert!(departed);
+        let post = SessionImage::decode(&root, recovery.sequencer().image()).unwrap();
+        assert_eq!(
+            post.members.iter().map(|m| m.player).collect::<Vec<_>>(),
+            vec![43]
+        );
+        assert_eq!(post.inputs.keys().copied().collect::<Vec<_>>(), vec![43]);
+        let receipt = recovery.sequencer().receipt();
+        for p in [8, LEAVER] {
+            assert!(receipt.watermarks.iter().any(|m| m.player == p && m.retired));
+            assert!(recovery
+                .sequencer()
+                .outbox()
+                .all(|r| r.output.recipient != p));
+        }
+        let end = committed_authority(&root, recovery.sequencer().image()).unwrap();
+        assert_eq!(end.human_count(), 1);
+        let w = end.world().unwrap();
+        for r in departed_racers {
+            assert!(matches!(w.cfg.racers[r].kind, race_core::RacerKind::Bot(_)));
+        }
+    }
+
+    #[test]
     fn sparse_native_seats_survive_deletion_and_reuse_with_fresh_fray_ids() {
         use decented_net::migration::{HandledInputs, SessionMember, Watermark};
         let mut original = host();

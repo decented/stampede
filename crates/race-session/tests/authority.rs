@@ -405,7 +405,7 @@ fn adapter_matches_the_pre_extraction_native_trace_and_restores_through_the_race
     );
     assert_eq!(
         root.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "d3be4cb48203b16d436cfb460f3acdb16cdb3f4c9430cae356e649848c3c0b6a"
+        "c79b80dec40fcde50d45ecc195a56690fd70c32d24b4510e6d301cb958e29bb2"
     );
     assert_eq!(restored.len(), 7);
 }

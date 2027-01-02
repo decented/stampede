@@ -1013,3 +1013,36 @@ fn shield_blocks_rug_and_printer_hits() {
     assert_eq!(w.racers[0].effects.dismount, 0.0);
     assert_eq!(w.racers[0].shield_t, 0.0);
 }
+
+#[test]
+fn le_mans_bot_perfect_mount_scales_with_difficulty() {
+    let boosts_for = |level: BotLevel| -> usize {
+        let mut boosts = 0usize;
+        for seed in 1..=8u64 {
+            let mut cfg = RaceConfig::quick(TrackId::Savanna, 7, level, seed);
+            cfg.le_mans = true;
+            let mut w = World::with_track(cfg, Arc::new(proving_ground()));
+            while w.phase == RacePhase::Countdown {
+                w.step(&[]);
+            }
+            w.drain_events();
+            for _ in 0..180 {
+                w.step(&[]);
+                for e in w.drain_events() {
+                    if matches!(e, Event::StartBoost { .. }) {
+                        boosts += 1;
+                    }
+                }
+            }
+            for r in &w.racers[1..] {
+                assert!(!r.effects.le_mans, "{level:?} seed {seed} failed to mount");
+            }
+        }
+        boosts
+    };
+    let dummy = boosts_for(BotLevel::Dummy);
+    let easy = boosts_for(BotLevel::Easy);
+    let hard = boosts_for(BotLevel::Hard);
+    assert_eq!(dummy, 0, "dummy bots must never earn Perfect Mount boost");
+    assert!(easy > 0 && easy < hard, "expected 0 < easy ({easy}) < hard ({hard})");
+}

@@ -784,12 +784,26 @@ impl HostAuthority {
         ) && !matches!(event, HostNetEvent::Left { peer } if self.by_peer.contains_key(peer))) {
             return Err(Error::Unauthorized);
         }
+        let mut departed = Vec::new();
         for event in events {
             match event {
                 HostNetEvent::Reliable { peer, bytes } => self.on_reliable(*peer, bytes),
-                HostNetEvent::Left { peer } => self.on_left(*peer),
+                HostNetEvent::Left { peer } => {
+                    self.migration_rx.remove(peer);
+                    self.migration_events.retain(|(p, _)| *p != *peer);
+                    if let Some(id) = self.by_peer.remove(peer) {
+                        self.kits.remove(&id);
+                        if let Some(i) = self.humans.iter().position(|h| h.id == id) {
+                            let h = self.humans.remove(i);
+                            departed.push(h.racer);
+                        }
+                    }
+                }
                 _ => unreachable!(),
             }
+        }
+        for racer in departed {
+            self.after_departure(racer);
         }
         self.flush();
         Ok(())
