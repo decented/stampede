@@ -211,6 +211,7 @@ impl Screen for ResultsScreen {
                 let place = me.as_ref().map(|m| m.place).unwrap_or(0);
                 let headline = if place == 1 { "You won!".to_string() } else if place > 0 { format!("{} place", ordinal(place)) } else { "Results".to_string() };
                 widgets::heading(&p, pos2(inner.left(), inner.top() + 17.0), Align2::LEFT_CENTER, &headline, 30.0, if place == 1 { theme::GOLD } else { theme::TEXT });
+                let mut has_gap = false;
                 if results.len() > 1 {
                     if let Some(mt) = me.as_ref().and_then(|m| m.time_s) {
                         let gap = if place == 1 {
@@ -219,7 +220,8 @@ impl Screen for ResultsScreen {
                             results.iter().find(|r| r.place == 1).and_then(|r| r.time_s).map(|s1| (format!("+{:.2}s behind 1st", (mt - s1).max(0.0)), theme::SAND))
                         };
                         if let Some((txt, col)) = gap {
-                            p.text(pos2(inner.left() + 2.0, inner.top() + if compact { 46.0 } else { 36.0 }), Align2::LEFT_CENTER, txt, theme::ui_bold(11.0), col);
+                            p.text(pos2(inner.left() + 2.0, inner.top() + if compact { 46.0 } else { 39.0 }), Align2::LEFT_CENTER, txt, theme::ui_bold(11.0), col);
+                            has_gap = true;
                         }
                     }
                 }
@@ -231,7 +233,7 @@ impl Screen for ResultsScreen {
                 p.text(pos2(inner.right(), inner.top() + if compact { 40.0 } else { 9.0 }), Align2::RIGHT_CENTER, &info.name, theme::ui_bold(12.5), theme::SAND);
                 p.text(pos2(inner.right(), inner.top() + if compact { 55.0 } else { 25.0 }), Align2::RIGHT_CENTER, format!("{mode}, {} lap{}", launch.config.laps, if launch.config.laps == 1 { "" } else { "s" }), theme::ui_medium(11.0), theme::TEXT_DIM);
                 // column heads
-                let hy = inner.top() + if compact { 77.0 } else { 48.0 };
+                let hy = inner.top() + if compact { 77.0 } else if has_gap { 56.0 } else { 48.0 };
                 let (c_coin, c_lap, c_time) = if compact { (inner.right(), inner.right() - 48.0, inner.right() - 48.0) } else { (inner.right(), inner.right() - 56.0, inner.right() - 56.0 - 84.0) };
                 let head = |x: f32, a: Align2, s: &str| p.text(pos2(x, hy), a, s, theme::ui_bold(10.5), theme::TEXT_DIM);
                 head(inner.left() + 4.0, Align2::LEFT_CENTER, "Place");
