@@ -143,6 +143,8 @@ struct Rig {
     phi: f32,
     airborne: bool,
     tuck: f32,
+    gliding: f32,
+    squat: f32,
     hip_y: f32,
     body_pitch: f32,
     /// Body frame (hip height, pitch).
@@ -168,11 +170,14 @@ fn rig(p: &OstrichPose) -> Rig {
     };
     let phi = p.gait_phase.rem_euclid(1.0);
     let airborne = p.airborne;
-    let tuck = if airborne { p.tuck.clamp(0.0, 1.0) } else { p.tuck.clamp(0.0, 1.0) * 0.5 };
+    let gliding = p.gliding.clamp(0.0, 1.0);
+    let squat = p.landing_squash.clamp(0.0, 1.0);
+    let tuck = (if airborne { p.tuck.clamp(0.0, 1.0) } else { p.tuck.clamp(0.0, 1.0) * 0.5 })
+        * (1.0 - 0.55 * gliding);
     let mut g = gait(speed);
-    // Hip height: a steady crouch that deepens with speed (only a faint bob at a jog).
+    // Hip height: a steady crouch that deepens with speed and on landing touchdown.
     let bob = g.bob * (phi * TAU * 2.0 + 0.6).sin();
-    let hip_y = if airborne { 1.0 } else { g.hip_h + 0.20 * tw + bob };
+    let hip_y = if airborne { 1.0 } else { (g.hip_h + 0.20 * tw + bob - 0.26 * squat).max(0.68) };
     // Keep the stance foot reachable from this hip height.
     let drop = hip_y + 0.02 - 0.07;
     let dmax = (L_THIGH + L_SHIN) * 0.995;
@@ -183,7 +188,9 @@ fn rig(p: &OstrichPose) -> Rig {
         + 0.12 * tw
         + 0.10 * p.trumping as u32 as f32
         + 0.004 * speed.min(8.0) / 8.0 * (phi * TAU * 2.0).sin() * (1.0 - sfp)
-        + 0.25 * tuck;
+        + 0.25 * tuck
+        + 0.10 * squat
+        - 0.10 * gliding;
     let u = Mat4::from_translation(Vec3::new(0.0, hip_y, 0.0)) * Mat4::from_rotation_x(body_pitch);
 
     // Root: scale, flip, pitch, lean, yaw, position.
@@ -211,6 +218,8 @@ fn rig(p: &OstrichPose) -> Rig {
         phi,
         airborne,
         tuck,
+        gliding,
+        squat,
         hip_y,
         body_pitch,
         u,
@@ -346,8 +355,9 @@ fn solve(p: &OstrichPose, time: f32) -> Solved {
         p.accent,
     );
     let flap = 0.22 * calm * (phi * TAU * 2.0).sin() * moving + 0.05 * (time * 2.0).sin();
-    let spread = if airborne { 0.9 + 0.09 * (time * 14.0).sin() } else { 0.07 + 0.08 * sfp + flap };
-    let sweep = -0.25 * sfp - 0.2 * tw;
+    let run_spread = if airborne { 0.9 + 0.09 * (time * 14.0).sin() } else { 0.07 + 0.08 * sfp + flap };
+    let spread = lerp(run_spread, 1.38 + 0.06 * (time * 8.0).sin(), r.gliding);
+    let sweep = lerp(-0.25 * sfp - 0.2 * tw, -0.10, r.gliding);
     for (side, mesh) in [(1.0f32, MeshId::WingL), (-1.0, MeshId::WingR)] {
         push(
             mesh,
@@ -523,12 +533,23 @@ pub(crate) struct BodyMotion {
     pub sfp: f32,
     /// 0..1 turbo wheel blend.
     pub tw: f32,
+    /// 0..1 touchdown compression pulse.
+    pub squat: f32,
+    /// 0..1 wing-glide pose blend.
+    pub gliding: f32,
 }
 
 #[cfg(feature = "characters")]
 pub(crate) fn body_motion(p: &OstrichPose) -> BodyMotion {
     let r = rig(p);
-    BodyMotion { root: r.root, pitch: r.body_pitch - 0.25 * r.tuck, sfp: r.sfp, tw: r.tw }
+    BodyMotion {
+        root: r.root,
+        pitch: r.body_pitch - 0.25 * r.tuck,
+        sfp: r.sfp,
+        tw: r.tw,
+        squat: r.squat,
+        gliding: r.gliding,
+    }
 }
 
 /// What the procedural rig still adds to a Nostrich (feature `characters`):

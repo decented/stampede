@@ -210,7 +210,7 @@ impl Screen for HomeScreen {
                     widgets::panel_solid(&p, card, 22.0);
                     widgets::heading(&p, pos2(card.center().x, card.top() + 30.0), Align2::CENTER_CENTER, "New here?", 28.0, theme::SAND);
                     let g = p.layout(
-                        "Try drills on the Paddock or short track lessons: steering, drifting, jumping, laser eyes and items. Start before your first race?".to_string(),
+                        "Try drills on the Paddock or short track lessons: steering, drifting, jumping, gliding and items. Start before your first race?".to_string(),
                         theme::ui_medium(13.5),
                         theme::TEXT,
                         w - 48.0,

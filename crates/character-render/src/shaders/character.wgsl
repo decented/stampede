@@ -83,7 +83,11 @@ fn finish(col: vec3<f32>, wpos: vec3<f32>) -> vec4<f32> {
     let f = 1.0 - exp(-g.fog.w * length(g.cam_pos.xyz - wpos));
     var c = mix(col, g.fog.rgb, f);
     if (g.misc.x > 0.5) {
-        c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+        let x = max(c, vec3<f32>(0.0));
+        let t = vec3<f32>(0.72);
+        let over = max(x - t, vec3<f32>(0.0));
+        let mapped = min(x, t) + (vec3<f32>(1.0) - t) * (over / (over + (vec3<f32>(1.0) - t)));
+        c = pow(mapped, vec3<f32>(1.0 / 2.2));
     }
     return vec4<f32>(c, 1.0);
 }

@@ -231,6 +231,8 @@ pub struct ClientSession {
     name: String,
     character: u8,
     attire: [u8; 3],
+    kit: Option<[u8; 5]>,
+    race_kits: [Option<[u8; 5]>; 8],
     phase: ClientPhase,
     host: Option<HostIdentity>,
     my_seat: Option<u8>,
@@ -283,7 +285,7 @@ fn input_tick_ms(t: i64) -> i64 {
 impl ClientSession {
     fn migration_clone(&self,transport:Box<dyn ClientTransport>)->Self {
         Self {
-            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,phase:self.phase.clone(),host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),not_signed_in:self.not_signed_in.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
+            migration_custom:Some(vec![]),transport,name:self.name.clone(),character:self.character,attire:self.attire,kit:self.kit,race_kits:self.race_kits,phase:self.phase.clone(),host:self.host.clone(),my_seat:self.my_seat,lobby:self.lobby.clone(),not_signed_in:self.not_signed_in.clone(),results:self.results.clone(),rematch_ends:self.rematch_ends,clock:self.clock.clone(),race:self.race.clone(),stats:self.stats.clone(),now:self.now,custom:self.custom.clone(),download:self.download.clone(),track_error:self.track_error.clone(),migration_rx:self.migration_rx.clone(),migration_events:self.migration_events.clone(),migration_dropped:self.migration_dropped,departures:self.departures.clone(),keep_passes:self.keep_passes.clone(),net_report:None,
             view:self.view.as_ref().map(|v|RaceView{world:v.world.clone(),you:v.you,hud:v.hud.clone(),standings:v.standings.clone(),events:v.events.clone(),correction:v.correction,over:v.over}),
         }
     }
@@ -346,6 +348,8 @@ impl ClientSession {
             name: proto::sanitize_name(name, "Player"),
             character,
             attire: [0; 3],
+            kit: None,
+            race_kits: [None; 8],
             phase: ClientPhase::Connecting("Connecting".into()),
             host: None,
             my_seat: None,
@@ -652,6 +656,20 @@ impl ClientSession {
         }
     }
 
+    /// Share Nostrich kit choices while seated in a lobby.
+    pub fn set_kit(&mut self, kit: [u8; 5]) {
+        let k = [kit[0].min(4), kit[1].min(2), kit[2].min(3), kit[3].min(3), kit[4].min(7)];
+        if self.kit != Some(k) && matches!(self.phase, ClientPhase::Lobby) {
+            self.kit = Some(k);
+            self.send(&ToHost::SetKit(k));
+        }
+    }
+
+    /// Synced Nostrich kit choices per racer index for the current race.
+    pub fn race_kits(&self) -> [Option<[u8; 5]>; 8] {
+        self.race_kits
+    }
+
     pub fn set_ready(&mut self, ready: bool) {
         if ready && self.downloading_track() { return; }
         self.send(&ToHost::SetReady(ready));
@@ -784,6 +802,7 @@ impl ClientSession {
                     self.view = None;
                     self.results = None;
                     self.rematch_ends = None;
+                    self.race_kits = [None; 8];
                 }
             }
             ToClient::TrackData { hash, idx, total, bytes } => {
@@ -834,6 +853,13 @@ impl ClientSession {
                 }
             }
             ToClient::NotSignedIn { seats } => self.not_signed_in = seats,
+            ToClient::Kits { kits } => {
+                for (racer, k) in kits {
+                    if let Some(slot) = self.race_kits.get_mut(racer as usize) {
+                        *slot = Some([k[0].min(4), k[1].min(2), k[2].min(3), k[3].min(3), k[4].min(7)]);
+                    }
+                }
+            }
             ToClient::Closed(why) => {
                 self.phase = if why == "host left" { ClientPhase::HostLeft } else { ClientPhase::Closed(why) };
             }
@@ -969,6 +995,7 @@ impl ClientSession {
         self.view = Some(view);
         self.results = None;
         self.rematch_ends = None;
+        self.race_kits = [None; 8];
         self.departures = Departures::default();
         self.phase = ClientPhase::Racing;
     }

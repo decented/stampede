@@ -23,6 +23,8 @@ pub const STAR_PAY: u32 = 20;
 pub const DRILL_STAR_PAY: u32 = 15;
 /// ₿ for the Master medal of a drill, paid once per drill.
 pub const DRILL_MASTER_PAY: u32 = 50;
+/// ₿ victory bonus for winning a Grand Prix overall (Cup 1, Cup 2).
+pub const CUP_PAY: [u32; 2] = [150, 250];
 /// The wallet never holds more than this (keeps sums from overflowing).
 pub const WALLET_CAP: u64 = 999_999_999;
 
@@ -49,9 +51,9 @@ pub struct Earn {
     pub place: u32,
     /// The place it was for (0 = none).
     pub place_n: u8,
-    /// New training stars, or new challenge medals, paid.
+    /// New training stars, challenge medals, drill rewards or cup bonus.
     pub bonus: u32,
-    /// What `bonus` is for: 0 none, 1 stars, 2 medals.
+    /// What `bonus` is for: 0 none, 1 stars, 2 medals, 3 drills, 4 cup.
     pub bonus_kind: u8,
 }
 
@@ -63,6 +65,13 @@ impl Earn {
     /// A race, battle or online race: coins and a place bonus.
     pub fn race(coins: u32, place: u8, racers: usize) -> Earn {
         Earn { coins, place: place_pay(place, racers.saturating_sub(1)), place_n: place, ..Earn::default() }
+    }
+
+    /// Earnings with an optional Grand Prix cup victory bonus attached.
+    pub fn with_cup(mut self, cup: usize) -> Earn {
+        self.bonus = CUP_PAY[cup.min(1)];
+        self.bonus_kind = 4;
+        self
     }
 
     /// The earnings of a finished offline race, from what the profile held before it
@@ -281,7 +290,7 @@ impl Ach {
             Ach::GpCup2 => "Win the Cup 2 Grand Prix",
             Ach::AllLessons => "Three stars on all five lessons",
             Ach::AnyGold => "Earn a gold medal in a challenge",
-            Ach::AllGold => "Gold in all ten challenges",
+            Ach::AllGold => "Gold in all nine challenges",
             Ach::Coins100 => "Collect 100 coins",
             Ach::Coins1000 => "Collect 1,000 coins",
             Ach::Bash50 => "Land 50 head-bashes",
@@ -291,7 +300,7 @@ impl Ach {
             Ach::OnlineWin => "Win an online race",
             Ach::Tricks10 => "Land 10 tricks in one race",
             Ach::CleanRace => "Finish a race without hitting a wall",
-            Ach::DrillSergeant => "Three stars on all five drills",
+            Ach::DrillSergeant => "Three stars on all four drills",
             Ach::ConeZone => "Earn the Master medal on any drill",
         }
     }
@@ -977,5 +986,16 @@ mod tests {
             0,
         );
         assert_eq!(s, RaceStats { bashes: 1, eggs: 1, purple_turbos: 1, tricks: 1, wall_hits: 1 });
+    }
+
+    #[test]
+    fn cup_victory_bonus_adds_to_payout() {
+        let e1 = Earn::race(12, 1, 8).with_cup(0);
+        assert_eq!(e1.bonus, CUP_PAY[0]);
+        assert_eq!(e1.bonus_kind, 4);
+        assert_eq!(e1.total(), 12 + 50 + 150);
+        let e2 = Earn::race(5, 2, 8).with_cup(1);
+        assert_eq!(e2.bonus, CUP_PAY[1]);
+        assert_eq!(e2.total(), 5 + 30 + 250);
     }
 }

@@ -270,6 +270,9 @@ pub struct HostAuthority {
     /// The seats last sent as [`ToClient::NotSignedIn`].
     #[serde(skip)]
     guest_seats: Vec<u8>,
+    /// Lobby kit choices by human seat id; kept outside checkpoints.
+    #[serde(skip)]
+    kits: HashMap<u8, [u8; 5]>,
 }
 
 impl HostAuthority {
@@ -308,6 +311,7 @@ impl HostAuthority {
             lan_token_hold_ms: None,
             own_guest: false,
             guest_seats: Vec::new(),
+            kits: HashMap::new(),
         }
     }
 
@@ -780,12 +784,26 @@ impl HostAuthority {
         ) && !matches!(event, HostNetEvent::Left { peer } if self.by_peer.contains_key(peer))) {
             return Err(Error::Unauthorized);
         }
+        let mut departed = Vec::new();
         for event in events {
             match event {
                 HostNetEvent::Reliable { peer, bytes } => self.on_reliable(*peer, bytes),
-                HostNetEvent::Left { peer } => self.on_left(*peer),
+                HostNetEvent::Left { peer } => {
+                    self.migration_rx.remove(peer);
+                    self.migration_events.retain(|(p, _)| *p != *peer);
+                    if let Some(id) = self.by_peer.remove(peer) {
+                        self.kits.remove(&id);
+                        if let Some(i) = self.humans.iter().position(|h| h.id == id) {
+                            let h = self.humans.remove(i);
+                            departed.push(h.racer);
+                        }
+                    }
+                }
                 _ => unreachable!(),
             }
+        }
+        for racer in departed {
+            self.after_departure(racer);
         }
         self.flush();
         Ok(())
@@ -950,6 +968,12 @@ impl HostAuthority {
             ToHost::SetAttire(attire) => {
                 if self.phase == HostPhase::Lobby { h.attire = attire.map(|v| v.min(3)); }
             }
+            ToHost::SetKit(kit) => {
+                if self.phase == HostPhase::Lobby {
+                    let k = [kit[0].min(4), kit[1].min(2), kit[2].min(3), kit[3].min(3), kit[4].min(7)];
+                    self.kits.insert(id, k);
+                }
+            }
             ToHost::SetCharacter(c) => {
                 if self.phase == HostPhase::Lobby && (c as usize) < CHARACTERS.len() && h.character != c {
                     h.character = c;
@@ -1091,6 +1115,7 @@ impl HostAuthority {
         self.migration_rx.remove(&peer);
         self.migration_events.retain(|(p, _)| *p != peer);
         let Some(id) = self.by_peer.remove(&peer) else { return };
+        self.kits.remove(&id);
         if let Some(i) = self.humans.iter().position(|h| h.id == id) {
             let h = self.humans.remove(i);
             self.after_departure(h.racer);
@@ -1199,6 +1224,16 @@ impl HostAuthority {
         for (peer, you) in starts {
             let race = (self.races & 0xFF) as u8;
             self.send(peer, &ToClient::RaceStart { config: cfg.clone(), custom: self.custom.as_ref().map(|t| t.hash), start_host_ms: start_ms, you, race });
+        }
+        let kits: Vec<(u8, [u8; 5])> = self
+            .humans
+            .iter()
+            .enumerate()
+            .take(8)
+            .filter_map(|(i, h)| self.kits.get(&h.id).copied().map(|k| (i as u8, k)))
+            .collect();
+        if !kits.is_empty() {
+            self.broadcast(&ToClient::Kits { kits });
         }
         self.lobby_dirty = true;
     }

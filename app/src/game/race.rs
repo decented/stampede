@@ -133,6 +133,8 @@ pub struct RaceScreen {
     last_tricks: u32,
     /// Laser Sniper: 1 right after a miss penalty, falling to 0.
     miss_flash: f32,
+    ramp_glide_n: u8,
+    saw_glide_ramp: bool,
     // Battle (SPEC 17.1).
     battle_anim: BattleAnim,
     /// The local seat, a surviving battle racer, or a chosen unfinished online racer.
@@ -200,6 +202,8 @@ pub fn with_source(launch: RaceLaunch, staging: Staging, src: Box<dyn RaceSource
         last_misses: 0,
         last_tricks: 0,
         miss_flash: 0.0,
+        ramp_glide_n: 0,
+        saw_glide_ramp: false,
         battle_anim: BattleAnim::new(),
         watch: seat,
         spectating: false,
@@ -310,7 +314,9 @@ impl RaceScreen {
         ctx.haptics.set_enabled(ctx.profile.haptics);
         let me = self.launch.config.racers.get(self.seat).map_or(ctx.profile.character, |r| r.character);
         self.src.set_attire(crate::ui::progress::attire(ctx.profile, me));
-        self.fx.start(ctx.profile.music_volume, ctx.profile.effects_volume, ctx.muted);
+        let night_motif = self.launch.config.track.track().theme.night
+            || race_core::TrackId::CUP2.contains(&self.launch.config.track);
+        self.fx.start(ctx.profile.music_volume, ctx.profile.effects_volume, ctx.muted, night_motif);
         if matches!(self.launch.kind, RaceKind::TimeTrial) && ctx.profile.show_ghost && !self.recording && self.ghost.is_none() {
             let (track, laps) = (self.launch.config.track, self.launch.config.laps);
             let g = ghosts::load(ctx.data_dir, track, laps, self.src.view().tun);
@@ -331,6 +337,9 @@ impl RaceScreen {
     fn react(&mut self, re: &Reactions, place: u8, time: f32) {
         if re.shake > 0.0 {
             self.rig.add_shake(re.shake);
+        }
+        if re.boost_kick > 0.0 {
+            self.rig.add_boost_kick(re.boost_kick);
         }
         if re.snap_camera {
             self.rig.snap();
@@ -761,6 +770,17 @@ impl RaceScreen {
         }
 
         // ---- the sim ----
+        if self.staging.autopilot.is_none() && !live_pause {
+            let v = self.src.view();
+            let r = &v.racers[self.seat];
+            let can_trigger = (r.effects.dismount > 0.0 && r.chase_offset().length() < 2.0)
+                || (r.effects.dismount <= 0.0
+                    && r.stun_t <= 0.0
+                    && r.effects.cake_eat <= 0.0
+                    && (r.on_ground || (r.from_ramp && r.air_t < 0.15 && !r.trick_pending)));
+            let suppress_until_ready = r.effects.dismount > 0.0 || (!r.on_ground && r.vel.y < 0.0 && r.air_h < 0.45);
+            self.ctl.arm_jump_buffer(can_trigger, suppress_until_ready);
+        }
         self.src.set_hands_off(live_pause);
         // Knocked out of an offline battle: the rest plays out at speed while the camera follows the leader.
         let sim_k = {
@@ -813,12 +833,28 @@ impl RaceScreen {
                 true,
             );
         }
-        let (re, place_now, race_time) = {
+        let (re, place_now, race_time, threat, glide_hint) = {
             let v = self.src.view();
             let re = self.fx.handle(&events, &v, Some(self.seat), ctx.haptics);
             let r = &v.racers[self.seat];
             self.fx.loops(r, v.tun.top_speed, dt, v.phase != RacePhase::Countdown);
-            (re, r.place, v.race_time)
+            let threat = (!watching && !self.recording && !live_pause && v.phase == RacePhase::Racing && r.finished_at.is_none())
+                .then(|| rear_threat(&v, self.seat))
+                .flatten();
+            if let Some(th) = threat {
+                self.fx.threat_warn(th.urgency);
+            }
+            if r.gliding {
+                self.ramp_glide_n = 2;
+            }
+            if r.from_ramp && !r.on_ground && r.air_t > 0.12 && !self.saw_glide_ramp {
+                self.saw_glide_ramp = true;
+                self.ramp_glide_n = self.ramp_glide_n.saturating_add(1);
+            } else if r.on_ground {
+                self.saw_glide_ramp = false;
+            }
+            let glide_hint = r.from_ramp && !r.on_ground && r.air_t > 0.12 && !r.gliding && self.ramp_glide_n <= 2;
+            (re, r.place, v.race_time, threat, glide_hint)
         };
         self.challenge_react(&re);
         self.battle_react(&re);
@@ -872,8 +908,16 @@ impl RaceScreen {
         let fp = view == CameraView::FirstPerson;
         let mut poses = self.pres.poses(&v, dt, fp.then_some(watch));
         super::rich::flag(&mut poses, self.seat);
-        if let Some(me) = poses.get_mut(self.seat) {
-            me.kit = crate::ui::progress::player_kit(ctx.profile, v.racers[self.seat].character);
+        let synced_kits = self.src.racer_kits();
+        for (i, pose) in poses.iter_mut().enumerate() {
+            if i == self.seat {
+                pose.kit = crate::ui::progress::player_kit(ctx.profile, v.racers[self.seat].character);
+            } else if let Some(k) = synced_kits.get(i).and_then(|x| *x) {
+                let kit = race_render::Kit::from(crate::platform::data_dir::KitChoice {
+                    head: k[0], eyes: k[1], neck: k[2], cloth: k[3], colour: k[4],
+                });
+                pose.kit = kit.without_paid().with_attire(v.racers[i].attire[1]);
+            }
         }
         let r = &v.racers[self.seat];
         let rw = &v.racers[watch];
@@ -894,6 +938,7 @@ impl RaceScreen {
             hold: rw.respawn_t > 0.0 && watch == self.seat && v.battle.is_none(),
             floor_y: floor,
             lateral: rw.lateral,
+            reduced_motion: ctx.profile.reduced_motion,
             intro: if v.phase == RacePhase::Countdown { 1.0 } else { 1.0 - smooth01(v.race_time / 1.8) },
             ceiling: (view != CameraView::FirstPerson).then(|| camera::deck_ceiling(&v.track, &lp, rw.track_idx as usize, rw.speed, view == CameraView::Far)).flatten(),
         };
@@ -1113,6 +1158,14 @@ impl RaceScreen {
             fade: respawn_fade,
             magnet: r.magnet_t > 0.0,
             shield: r.shield_t > 0.0,
+            gliding: r.gliding,
+            glide_hint,
+            cake_lock: if r.effects.cake_eat > 0.0 {
+                (r.effects.cake_eat / v.tun.playful.cake_time.max(0.1)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            threat,
             unstick_hint: self.unstick.hint(),
         };
         self.frame = Some(frame);
@@ -1315,6 +1368,48 @@ impl RaceScreen {
             _ => Transition::None,
         }
     }
+}
+
+/// Closest approaching threat behind the player for the directional HUD pill.
+fn rear_threat(v: &super::source::RaceView<'_>, seat: usize) -> Option<hud::Threat> {
+    let me = v.racers.get(seat)?;
+    let fwd = race_core::math::forward(me.yaw);
+    let rgt = race_core::math::right(me.yaw);
+    let mut best: Option<hud::Threat> = None;
+    let mut consider = |kind: hud::ThreatKind, pos: Vec3, max_d: f32| {
+        let rel = pos - me.pos;
+        let d = glam::Vec2::new(rel.x, rel.z).length();
+        if d > max_d || rel.dot(fwd) > 1.5 {
+            return;
+        }
+        let urgency = ((max_d - d) / max_d).clamp(0.0, 1.0);
+        let side = (rel.dot(rgt) / 3.0).clamp(-1.0, 1.0);
+        if best.is_none_or(|b| urgency > b.urgency) {
+            best = Some(hud::Threat { kind, side, urgency });
+        }
+    };
+    for p in v.projectiles {
+        match p.kind {
+            race_core::ProjectileKind::DollarBill if p.target == Some(seat as u8) => {
+                consider(hud::ThreatKind::Bill, p.pos, 45.0);
+            }
+            race_core::ProjectileKind::HunterEgg if p.target == Some(seat as u8) => {
+                consider(hud::ThreatKind::Egg, p.pos, 45.0);
+            }
+            _ => {}
+        }
+    }
+    for rs in &v.play.roses {
+        if rs.victim == seat as u8 && me.effects.rose <= 0.0 {
+            consider(hud::ThreatKind::Rose, rs.pos, 35.0);
+        }
+    }
+    for (i, o) in v.racers.iter().enumerate() {
+        if i != seat && o.trumping() {
+            consider(hud::ThreatKind::Trump, o.pos, 55.0);
+        }
+    }
+    best
 }
 
 /// Opponents beside the local racer (for flick-to-bash).

@@ -72,6 +72,8 @@ pub struct Follow<'a> {
     /// Lateral offset on the road (+ right): the grid intro slides the camera
     /// toward the centre line so it is not inside the row behind.
     pub lateral: f32,
+    /// Damp camera shake and dynamic speed/boost FOV kicks.
+    pub reduced_motion: bool,
     /// Underside of the lowest bridge deck over the racer's road ahead of and
     /// behind it (world y), or `None`: the chase eye dips to stay beneath it.
     /// See [`deck_ceiling`].
@@ -113,6 +115,8 @@ pub struct CameraRig {
     fov: f32,
     fp_fwd: Vec3,
     shake: f32,
+    boost_kick: f32,
+    reduced_motion: bool,
     /// How far the chase eye is held below its usual height by a deck overhead (m).
     dip: Option<f32>,
     last: Camera,
@@ -122,7 +126,7 @@ pub struct CameraRig {
 
 impl Default for CameraRig {
     fn default() -> Self {
-        CameraRig { yaw: 0.0, anchor_y: 0.0, back: CHASE_BACK, fov: 70.0, fp_fwd: Vec3::Z, shake: 0.0, dip: None, last: Camera::default(), ready: false, view: CameraView::Chase }
+        CameraRig { yaw: 0.0, anchor_y: 0.0, back: CHASE_BACK, fov: 70.0, fp_fwd: Vec3::Z, shake: 0.0, boost_kick: 0.0, reduced_motion: false, dip: None, last: Camera::default(), ready: false, view: CameraView::Chase }
     }
 }
 
@@ -135,15 +139,20 @@ impl CameraRig {
     pub fn snap(&mut self) {
         self.ready = false;
         self.dip = None;
+        self.boost_kick = 0.0;
     }
 
     pub fn add_shake(&mut self, amp: f32) {
         self.shake = (self.shake + amp).min(0.9);
     }
 
+    pub fn add_boost_kick(&mut self, amp: f32) {
+        self.boost_kick = (self.boost_kick + amp).min(4.0);
+    }
+
     /// The world-space shake offset for this instant.
     pub fn shake_vec(&self, t: f32) -> Vec3 {
-        let a = self.shake;
+        let a = self.shake * if self.reduced_motion { 0.2 } else { 1.0 };
         Vec3::new((t * 57.0).sin(), (t * 43.0 + 1.3).sin() * 0.8, (t * 49.0 + 2.1).sin()) * a * 0.5
     }
 
@@ -153,7 +162,9 @@ impl CameraRig {
             self.ready = false;
             self.dip = None;
         }
+        self.reduced_motion = f.reduced_motion;
         self.shake = ease_to(self.shake, 0.0, 7.0, dt);
+        self.boost_kick = ease_to(self.boost_kick, 0.0, 5.5, dt);
         if f.hold && self.ready {
             return self.last;
         }
@@ -205,7 +216,10 @@ impl CameraRig {
         self.dip = Some(dip);
         eye.y = (eye.y - dip).max(f.floor_y);
         let target = Vec3::new(p.pos.x, 0.0, p.pos.z) + rgt * (side * 0.8) + fwd * ahead + Vec3::Y * (self.anchor_y * 0.6 + p.pos.y * 0.4 + if far { FAR_AIM } else { CHASE_AIM });
-        let want_fov = (if far { 62.0 } else { 70.0 }) + 7.0 * f.speed_frac.clamp(0.0, 1.2) + if f.boosting { 5.0 } else { 0.0 };
+        let motion_k = if f.reduced_motion { 0.28 } else { 1.0 };
+        let base_fov = if far { 62.0 } else { 70.0 };
+        let boost_fov = if f.boosting { 5.0 } else { 0.0 } + self.boost_kick;
+        let want_fov = base_fov + (7.0 * f.speed_frac.clamp(0.0, 1.2) + boost_fov) * motion_k;
         self.fov = ease_to(self.fov, want_fov, 4.5, dt);
         Camera { eye, target, up: Vec3::Y, fov_y: self.fov.to_radians(), near: 0.3, far: 700.0 }
     }
@@ -237,7 +251,8 @@ impl CameraRig {
         if flat != Vec3::ZERO {
             look = flat * a.cos() + Vec3::Y * a.sin();
         }
-        let want_fov = 76.0 + 9.0 * f.speed_frac.clamp(0.0, 1.2) + if f.boosting { 6.0 } else { 0.0 };
+        let motion_k = if f.reduced_motion { 0.28 } else { 1.0 };
+        let want_fov = 76.0 + (9.0 * f.speed_frac.clamp(0.0, 1.2) + if f.boosting { 6.0 } else { 0.0 } + self.boost_kick) * motion_k;
         self.fov = ease_to(self.fov, want_fov, 4.5, dt);
         Camera { eye, target: eye + look * 30.0, up, fov_y: self.fov.to_radians(), near: 0.08, far: 700.0 }
     }
@@ -271,7 +286,7 @@ mod tests {
     use super::*;
 
     fn follow(pose: &OstrichPose) -> Follow<'_> {
-        Follow { pose, speed_frac: 1.0, boosting: false, drifting: false, spun_out: false, hold: false, floor_y: -100.0, intro: 0.0, lateral: 0.0, ceiling: None }
+        Follow { pose, speed_frac: 1.0, boosting: false, drifting: false, spun_out: false, hold: false, floor_y: -100.0, intro: 0.0, lateral: 0.0, reduced_motion: false, ceiling: None }
     }
 
     #[test]

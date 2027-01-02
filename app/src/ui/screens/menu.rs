@@ -160,7 +160,7 @@ impl Screen for MenuScreen {
                 Rect::from_min_size(pos2(x0 + c as f32 * (col + gap), y), vec2(col, h))
             };
             let medals = ctx.profile.challenge_medals.iter().filter(|m| **m > 0).count();
-            let chal_sub = if medals > 0 { format!("{medals} of {} medals", race_core::ChallengeId::ALL.len()) } else { "Ten scored runs".to_string() };
+            let chal_sub = if medals > 0 { format!("{medals} of {} medals", race_core::ChallengeId::ALL.len() - 1) } else { "Nine scored runs".to_string() };
             let slots = [
                 Rect::from_min_size(pos2(x0, y0), vec2(w, hero_h)),
                 row(0, 0, row_h),

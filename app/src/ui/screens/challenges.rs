@@ -334,7 +334,7 @@ fn detail(r: &ChallengeResult) -> Option<String> {
         ChallengeId::Elimination => Some(elimination_detail(r.score)),
         ChallengeId::EggHunt if !common::challenge_completed(r) => Some(format!("{} of 20 eggs before time ran out", r.progress)),
         ChallengeId::DriftKing => Some(format!("{} scoring drifts", r.progress)),
-        ChallengeId::LaserSniper if !common::challenge_completed(r) => Some(format!("{} of 15 eggs before time ran out", r.progress)),
+        ChallengeId::LaserSniper if !common::challenge_completed(r) => Some(format!("{} of 15 tails before time ran out", r.progress)),
         ChallengeId::RampRider => Some(format!("{} tricks landed", r.progress)),
         ChallengeId::LastFeather => Some(last_feather_detail(r.score, r.progress)),
         _ => None,
@@ -436,6 +436,9 @@ impl Screen for ChallengeResultScreen {
                 let mut tp = p.clone();
                 tp.set_opacity(ne);
                 widgets::heading(&tp, pos2(mc.x, mc.y + big + 22.0 - (1.0 - ne) * 8.0), Align2::CENTER_CENTER, &format!("{} medal!", name), 26.0, medal_colors(res.medal).0);
+                if let Some(hint) = next_medal_gap(id, &res) {
+                    tp.text(pos2(mc.x, mc.y + big + 44.0), Align2::CENTER_CENTER, hint, theme::ui_bold(12.5), theme::SAND);
+                }
                 if res.medal >= 2 || new_best {
                     widgets::confetti(&p, brand, Rect::from_min_max(safe.min, pos2(safe.right(), safe.bottom())), (t - land_t).max(0.0), if res.medal == 3 { 40 } else { 18 });
                 }
@@ -541,6 +544,29 @@ impl Screen for ChallengeResultScreen {
 
 fn launch_kind(o: &RaceOutcome) -> &RaceKind {
     &o.launch.kind
+}
+
+/// How far the player was from the next medal tier (Bronze->Silver, Silver->Gold).
+fn next_medal_gap(id: ChallengeId, r: &ChallengeResult) -> Option<String> {
+    if r.medal == 0 || r.medal >= 3 || !common::challenge_completed(r) {
+        return None;
+    }
+    let next = id.medal_thresholds()[r.medal as usize];
+    let name = medal_name(r.medal + 1);
+    let diff = if id.higher_is_better() { (next - r.score).max(0.0) } else { (r.score - next).max(0.0) };
+    match id {
+        ChallengeId::EggHunt | ChallengeId::TurboTimeAttack | ChallengeId::LaserSniper => {
+            (diff > 0.05).then(|| format!("{diff:.1}s from {name}"))
+        }
+        ChallengeId::Elimination | ChallengeId::LastFeather => {
+            let spots = diff.round() as u32;
+            (spots > 0).then(|| format!("{spots} place{} from {name}", if spots == 1 { "" } else { "s" }))
+        }
+        _ => {
+            let pts = diff.ceil() as u32;
+            (pts > 0).then(|| format!("{pts} more for {name}"))
+        }
+    }
 }
 
 #[cfg(test)]

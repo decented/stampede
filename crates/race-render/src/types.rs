@@ -621,6 +621,10 @@ pub struct OstrichPose {
     pub spin: f32,
     /// 0..1 forward flip (ramp trick).
     pub trick_flip: f32,
+    /// 0..1 wing-glide pose blend while falling with jump held.
+    pub gliding: f32,
+    /// 0..1 touchdown leg compression pulse.
+    pub landing_squash: f32,
     /// Uniform model scale (1.0 = normal).
     pub scale: f32,
     pub body: Rgb,
@@ -678,6 +682,8 @@ impl Default for OstrichPose {
             laser_on: false,
             spin: 0.0,
             trick_flip: 0.0,
+            gliding: 0.0,
+            landing_squash: 0.0,
             scale: 1.0,
             body: [0.86, 0.72, 0.5],
             neck: [0.93, 0.66, 0.6],
@@ -815,6 +821,8 @@ pub struct TargetInst {
     pub alive: bool,
     /// 0..1 white flash while being lasered.
     pub hit_flash: f32,
+    /// 0..1 close-range bad-egg visual tell intensity.
+    pub bad_tell: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

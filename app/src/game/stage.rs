@@ -37,6 +37,7 @@ struct Gfx {
     world: Option<WorldKey>,
     custom_generation: u64,
     quality: race_render::Quality,
+    rich_attached: bool,
 }
 
 thread_local! {
@@ -288,13 +289,20 @@ pub fn draw(pass: &mut ScenePass, key: WorldKey, geom: impl FnOnce() -> Arc<Worl
         let g = slot.get_or_insert_with(|| {
             let t0 = std::time::Instant::now();
             let mut renderer = Renderer::new(pass.device, pass.queue, pass.format, quality);
-            super::rich::attach(&mut renderer, pass.device, pass.queue);
+            let attach = quality != race_render::Quality::Battery;
+            if attach {
+                super::rich::attach(&mut renderer, pass.device, pass.queue);
+            }
             log::info!("stage: renderer created in {:.1} ms ({:?}, {:?})", t0.elapsed().as_secs_f32() * 1000.0, pass.format, quality);
-            ManuallyDrop::new(Gfx { renderer, format: pass.format, device_id: pass.device_id, size: (0, 0), world: None, custom_generation: 0, quality })
+            ManuallyDrop::new(Gfx { renderer, format: pass.format, device_id: pass.device_id, size: (0, 0), world: None, custom_generation: 0, quality, rich_attached: attach })
         });
         if g.quality != quality {
             g.renderer.set_quality(quality);
             g.quality = quality;
+        }
+        if quality != race_render::Quality::Battery && !g.rich_attached {
+            super::rich::attach(&mut g.renderer, pass.device, pass.queue);
+            g.rich_attached = true;
         }
         if let Some((d, _, _)) = diag {
             g.renderer.set_diag(d);
@@ -442,9 +450,12 @@ pub fn warm_renderer(pass: &mut ScenePass, track: Option<TrackId>) {
         let g = slot.get_or_insert_with(|| {
             let t0 = std::time::Instant::now();
             let mut renderer = Renderer::new(pass.device, pass.queue, pass.format, quality);
-            super::rich::attach(&mut renderer, pass.device, pass.queue);
+            let attach = quality != race_render::Quality::Battery;
+            if attach {
+                super::rich::attach(&mut renderer, pass.device, pass.queue);
+            }
             log::info!("stage: renderer warmed in {:.1} ms", t0.elapsed().as_secs_f32() * 1000.0);
-            ManuallyDrop::new(Gfx { renderer, format: pass.format, device_id: pass.device_id, size: (0, 0), world: None, custom_generation: 0, quality })
+            ManuallyDrop::new(Gfx { renderer, format: pass.format, device_id: pass.device_id, size: (0, 0), world: None, custom_generation: 0, quality, rich_attached: attach })
         });
         if g.size != pass.size_px {
             g.renderer.resize(pass.size_px.0, pass.size_px.1);

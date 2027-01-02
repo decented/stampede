@@ -125,18 +125,40 @@ pub fn teaches(d: DrillId) -> &'static str {
         DrillId::Slalom => "Steering",
         DrillId::DriftRing => "Drift & boost",
         DrillId::Hurdles => "Jumping",
-        DrillId::LaserRange => "Laser eyes",
+        DrillId::LaserRange => "Laser Sniper",
         DrillId::BashBuddy => "Head-bash",
     }
 }
 
+/// Playable track lessons in progression order.
+const VISIBLE_LESSONS: [LessonId; 5] = [
+    LessonId::RunSteer,
+    LessonId::DriftBoost,
+    LessonId::Jump,
+    LessonId::CoinsItems,
+    LessonId::LaserEyes,
+];
+
 fn lesson_number(lesson: LessonId) -> u8 {
-    lesson.number() - u8::from(lesson == LessonId::CoinsItems)
+    match lesson {
+        LessonId::RunSteer => 1,
+        LessonId::DriftBoost => 2,
+        LessonId::Jump => 3,
+        LessonId::CoinsItems => 4,
+        LessonId::LaserEyes => 5,
+        LessonId::HeadBash => 6,
+    }
 }
 
-/// Is lesson `i` open? The first always; the rest once the one before has a star.
+/// Is lesson `i` (`LessonId::ALL` index) open? Run & Steer -> Drift -> Jump -> Coins & Items + Laser Eyes.
 pub fn unlocked(stars: &[u8; 6], i: usize) -> bool {
-    i == 0 || stars[if i == 5 { 3 } else { i - 1 }] >= 1
+    match i {
+        0 => true,
+        1 => stars[0] >= 1,
+        2 => stars[1] >= 1,
+        3..=5 => stars[2] >= 1,
+        _ => false,
+    }
 }
 
 /// A lesson launch for `lesson` on the Oval.
@@ -186,15 +208,22 @@ impl Screen for TrainingScreen {
         }
         if let Some(r) = self.result.take() {
             let i = LessonId::ALL.iter().position(|l| *l == r.lesson).unwrap_or(0);
-            let next = (i + 1..6).find(|&j| j != 4);
-            let was_open_next = next.map(|j| unlocked(&ctx.profile.lesson_stars, j)).unwrap_or(true);
+            let was_open = VISIBLE_LESSONS.map(|l| unlocked(&ctx.profile.lesson_stars, l as usize));
             let stars = if r.done { r.stars.clamp(1, 3) } else { 0 };
             let prev_stars = ctx.profile.lesson_stars[i];
             if stars > ctx.profile.lesson_stars[i] {
                 ctx.profile.lesson_stars[i] = stars;
             }
             ctx.save_profile();
-            let unlocked_now = if r.done && !was_open_next { next.map(|j| LessonId::ALL[j]) } else { None };
+            let unlocked_now = if r.done {
+                VISIBLE_LESSONS
+                    .iter()
+                    .enumerate()
+                    .find(|&(idx, &l)| l != r.lesson && !was_open[idx] && unlocked(&ctx.profile.lesson_stars, l as usize))
+                    .map(|(_, &l)| l)
+            } else {
+                None
+            };
             self.banner = Some(Banner { lesson: r.lesson, stars, done: r.done, unlocked: unlocked_now, age: 0.0 });
             use crate::ui::progress::{self, Earn, Kind, Played};
             let earn = Earn { bonus: progress::STAR_PAY * stars.saturating_sub(prev_stars) as u32, bonus_kind: 1, ..Earn::default() };
@@ -304,20 +333,25 @@ impl Screen for TrainingScreen {
             }
             let lesson_cols = if portrait { 2 } else { 5 };
             let cw = (body.width() - gap * (lesson_cols - 1) as f32) / lesson_cols as f32;
-            let next_up = (0..6).filter(|&i| i != 4).find(|&i| unlocked(&stars, i) && stars[i] == 0);
-            for (col, (i, lesson)) in LessonId::ALL.iter().enumerate().filter(|(_, id)| **id != LessonId::HeadBash).enumerate() {
+            let next_up = VISIBLE_LESSONS
+                .iter()
+                .map(|&l| l as usize)
+                .find(|&i| unlocked(&stars, i) && stars[i] == 0);
+            for (col, &lesson) in VISIBLE_LESSONS.iter().enumerate() {
+                let i = lesson as usize;
                 let rect = Rect::from_min_size(pos2(body.left() + (col % lesson_cols) as f32 * (cw + gap), y1 + label_h + S2 * 0.5 + if portrait { 36.0 + (col / lesson_cols) as f32 * (lessons_h + gap) } else { 0.0 }), vec2(cw, lessons_h));
                 let e = widgets::enter(t, i + 3);
                 let open = unlocked(&stars, i);
-                let just = banner.filter(|b| b.0 == *lesson).map(|b| b.4);
-                let fresh_unlock = banner.and_then(|b| b.3).filter(|l| l == lesson).map(|_| banner.map(|b| b.4).unwrap_or(0.0));
-                let clicked = widgets::staged(ui, e, vec2(0.0, 36.0), |ui, off| lesson_card(ui, rect.translate(off), i, *lesson, stars[i], open, next_up == Some(i), just, fresh_unlock, tm));
+                let just = banner.filter(|b| b.0 == lesson).map(|b| b.4);
+                let fresh_unlock = banner.and_then(|b| b.3).filter(|l| *l == lesson).map(|_| banner.map(|b| b.4).unwrap_or(0.0));
+                let clicked = widgets::staged(ui, e, vec2(0.0, 36.0), |ui, off| lesson_card(ui, rect.translate(off), i, lesson, stars[i], open, next_up == Some(i), just, fresh_unlock, tm));
                 if clicked && open {
                     feedback::select(ctx);
-                    out = Transition::Push(crate::game::race_screen(launch_for_on(ctx.profile, *lesson, venue.track())));
+                    out = Transition::Push(crate::game::race_screen(launch_for_on(ctx.profile, lesson, venue.track())));
                 } else if clicked {
                     feedback::back(ctx);
-                    ctx.say(format!("Finish lesson {} first", lesson_number(*lesson) - 1));
+                    let need = match lesson { LessonId::CoinsItems | LessonId::LaserEyes => 3, _ => lesson_number(lesson).saturating_sub(1) };
+                    ctx.say(format!("Finish lesson {need} first"));
                 }
             }
 
@@ -477,7 +511,7 @@ fn lesson_card(ui: &mut egui::Ui, rect: Rect, i: usize, lesson: LessonId, stars:
     } else {
         p.text(bc + vec2(0.0, 0.5), Align2::CENTER_CENTER, format!("{}", lesson_number(lesson)), theme::title(14.0), Color32::WHITE);
     }
-    let title = lesson.title();
+    let title = if lesson == LessonId::LaserEyes { "Laser Sniper" } else { lesson.title() };
     let ts = art::fit_size(&p, title, theme::title, 15.5, rect.width() - 36.0 - 30.0);
     art::outlined(&p, pos2(rect.left() + 36.0, rect.top() + 21.0), Align2::LEFT_CENTER, title, theme::title(ts), fade(theme::TEXT, dim), theme::OUTLINE, (ts * 0.07).max(1.0), 1.0);
     let mc = pos2(rect.right() - 17.0, rect.top() + 21.0);
@@ -500,7 +534,8 @@ fn lesson_card(ui: &mut egui::Ui, rect: Rect, i: usize, lesson: LessonId, stars:
     } else {
         p.rect_filled(rect, CornerRadius::same(r as u8), rgba(10, 3, 22, 0.40));
         icons::draw(&p, Icon::Lock, pos2(rect.left() + 18.0, fy), 15.0, theme::TEXT_DIM);
-        let label = format!("Finish lesson {}", lesson_number(lesson) - 1);
+        let need = match lesson { LessonId::CoinsItems | LessonId::LaserEyes => 3, _ => lesson_number(lesson).saturating_sub(1) };
+        let label = format!("Finish lesson {need}");
         let size = art::fit_size(&p, &label, theme::ui_bold, 10.0, rect.width() - 41.0);
         p.text(pos2(rect.left() + 31.0, fy), Align2::LEFT_CENTER, label, theme::ui_bold(size), theme::TEXT_DIM);
     }
@@ -561,5 +596,9 @@ mod tests {
         assert!(unlocked(&s, 0) && !unlocked(&s, 1));
         s[0] = 1;
         assert!(unlocked(&s, 1) && !unlocked(&s, 2));
+        s[1] = 1;
+        assert!(unlocked(&s, 2) && !unlocked(&s, 5) && !unlocked(&s, 3));
+        s[2] = 1;
+        assert!(unlocked(&s, 5) && unlocked(&s, 3));
     }
 }

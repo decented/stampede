@@ -12,6 +12,7 @@ use race_core::{Event, HitCause, Item, Racer, RacePhase};
 #[derive(Default, Debug)]
 pub struct Reactions {
     pub shake: f32,
+    pub boost_kick: f32,
     pub snap_camera: bool,
     pub go: bool,
     pub perfect_start: bool,
@@ -49,6 +50,8 @@ pub struct Fx {
     paused: bool,
     laughed: [bool; 8],
     frog_laughed: [bool; 3],
+    was_gliding: bool,
+    threat_cd: f32,
 }
 
 fn play(sfx: Sfx, gain: f32, pitch: f32) {
@@ -72,11 +75,15 @@ impl Fx {
     }
 
     /// Start the race music and push the volume settings.
-    pub fn start(&mut self, music: f32, effects: f32, muted: bool) {
+    pub fn start(&mut self, music: f32, effects: f32, muted: bool, night_motif: bool) {
         self.apply_volumes(music, effects, muted);
+        self.was_gliding = false;
+        self.threat_cd = 0.0;
+        let track = if night_motif { MusicTrack::RaceNight } else { MusicTrack::Race };
         sound::with(|a| {
             a.resume_all();
-            a.set_music(Some(MusicTrack::Race));
+            a.set_music_rate(1.0);
+            a.set_music(Some(track));
         });
     }
 
@@ -101,9 +108,12 @@ impl Fx {
         sound::with(|a| {
             a.stop_loops();
             a.resume_all();
+            a.set_music_rate(1.0);
             a.set_music(Some(MusicTrack::Menu));
         });
         self.paused = false;
+        self.was_gliding = false;
+        self.threat_cd = 0.0;
     }
 
     /// Restarting: silence the loops but keep the race music going.
@@ -111,8 +121,21 @@ impl Fx {
         sound::with(|a| {
             a.stop_loops();
             a.resume_all();
+            a.set_music_rate(1.0);
         });
         self.paused = false;
+        self.was_gliding = false;
+        self.threat_cd = 0.0;
+    }
+
+    /// Play a warning pip if an imminent rear threat is closing in.
+    pub fn threat_warn(&mut self, urgency: f32) {
+        if self.muted || self.threat_cd > 0.0 {
+            return;
+        }
+        let u = urgency.clamp(0.0, 1.0);
+        play(Sfx::ThreatWarn, 0.55 + 0.35 * u, 0.95 + 0.15 * u);
+        self.threat_cd = 0.65 - 0.35 * u;
     }
 
     /// The speed-driven loops (footsteps, wind, skid, laser hum).
@@ -121,12 +144,19 @@ impl Fx {
         if self.chain_t <= 0.0 {
             self.chain = 0;
         }
+        self.threat_cd = (self.threat_cd - dt).max(0.0);
+        if racing && r.gliding && !self.was_gliding && !self.muted {
+            play(Sfx::Glide, 0.75, 1.0);
+        }
+        self.was_gliding = racing && r.gliding;
         let s = (r.speed.max(0.0) / top).clamp(0.0, 1.2);
         let grounded = r.on_ground && racing;
         let slip = (r.vel.x * r.yaw.cos() - r.vel.z * r.yaw.sin()).abs() / 8.0;
+        let wind_gain = (s * s * 0.9 + if racing && r.gliding { 0.35 } else { 0.0 }).min(1.3);
+        let wind_pitch = 0.8 + 0.6 * s + if racing && r.gliding { 0.25 } else { 0.0 };
         sound::with(|a| {
             a.set_loop(LoopId::Footsteps, if grounded { (s * 3.0).min(1.0) } else { 0.0 }, 0.6 + 1.5 * s);
-            a.set_loop(LoopId::Wind, s * s * 0.9, 0.8 + 0.6 * s);
+            a.set_loop(LoopId::Wind, wind_gain, wind_pitch);
             a.set_loop(LoopId::Skid, if r.drift.active && grounded { 0.5 + 0.5 * slip.clamp(0.0, 1.0) } else { 0.0 }, 0.9 + 0.3 * s);
             a.set_loop(LoopId::LaserHum, if r.laser.firing || r.mega_t > 0.0 { 0.6 + 0.4 * r.laser.heat } else { 0.0 }, 0.8 + 0.8 * r.laser.heat);
         });
@@ -179,7 +209,7 @@ impl Fx {
         }
         for e in events {
             match *e {
-                Event::Countdown { n } => snd(Sfx::CountdownBeep, 1.0, 1.0 + (3 - n.min(3)) as f32 * 0.0, m),
+                Event::Countdown { n } => snd(Sfx::CountdownBeep, 1.0, 0.94 + (3 - n.min(3)) as f32 * 0.07, m),
                 Event::Go => {
                     snd(Sfx::CountdownGo, 1.0, 1.0, m);
                     re.go = true;
@@ -200,10 +230,32 @@ impl Fx {
                     };
                     snd(s, 1.0, 1.0, m);
                 }
-                Event::Boost { racer, .. } | Event::BoostPad { racer } | Event::TrickBoost { racer } => {
-                    snd(Sfx::Boost, near(racer), 1.0, m);
+                Event::Boost { racer, tier } => {
+                    let t = tier.saturating_sub(1).min(2) as usize;
+                    let gain = [0.85, 0.95, 1.05][t];
+                    let pitch = [0.95, 1.08, 1.22][t];
+                    snd(Sfx::Boost, near(racer) * gain, pitch, m);
                     if is_me(racer) {
                         hap.pulse(Pulse::Boost);
+                        re.boost_kick += [0.7, 1.2, 1.9][t];
+                        if tier >= 3 {
+                            snd(Sfx::SparkTier3, 0.45, 1.15, m);
+                            re.shake += 0.09;
+                        }
+                    }
+                }
+                Event::BoostPad { racer } => {
+                    snd(Sfx::Boost, near(racer), 1.12, m);
+                    if is_me(racer) {
+                        hap.pulse(Pulse::Boost);
+                        re.boost_kick += 1.4;
+                    }
+                }
+                Event::TrickBoost { racer } => {
+                    snd(Sfx::Boost, near(racer), 1.18, m);
+                    if is_me(racer) {
+                        hap.pulse(Pulse::Boost);
+                        re.boost_kick += 1.5;
                     }
                 }
                 Event::Trick { racer } => snd(Sfx::Jump, near(racer), 1.35, m),
@@ -243,13 +295,13 @@ impl Fx {
                         Item::Feather => snd(Sfx::Boost, g, 1.1, m),
                         Item::RollingEgg | Item::HunterEgg => snd(Sfx::EggThrow, g, 1.0, m),
                         Item::Cactus => snd(Sfx::Cactus, g * 0.7, 1.2, m),
-                        Item::Laptop
-                        | Item::OrangePill
-                        | Item::EggScrambler
-                        | Item::SharedCake
-                        | Item::MoneyPrinter
-                        | Item::RugPull
-                        | Item::Rose => snd(Sfx::ItemGet, g * 0.7, 1.2, m),
+                        Item::RugPull => snd(Sfx::RugDrop, g * 0.85, 1.0, m),
+                        Item::MoneyPrinter => snd(Sfx::PrinterWhir, g * 0.85, 1.0, m),
+                        Item::OrangePill => snd(Sfx::OrangePill, g * 0.85, 1.0, m),
+                        Item::SharedCake => snd(Sfx::Cake, g * 0.85, 1.0, m),
+                        Item::EggScrambler => snd(Sfx::Cake, g * 0.8, 1.25, m),
+                        Item::Rose => snd(Sfx::Cake, g * 0.8, 1.12, m),
+                        Item::Laptop => snd(Sfx::LaserZap, g * 0.55, 1.45, m),
                         Item::Magnet => snd(Sfx::ItemGet, g * 0.7, 1.5, m),
                         Item::LaserTrump => snd(Sfx::Trump, g, 1.0, m),
                         Item::Shield | Item::Lightning | Item::MegaLaser => {}
@@ -312,6 +364,7 @@ impl Fx {
                 }
                 Event::FinalLap { racer } if is_me(racer) => {
                     snd(Sfx::FinalLap, 1.0, 1.0, m);
+                    sound::with(|a| a.set_music_rate(1.07));
                     re.final_lap = true;
                 }
                 Event::Finished { racer, place, time } if is_me(racer) => {

@@ -201,7 +201,7 @@ impl Payout {
             lines.push((place_label, format!("{}", ea.place), theme::SAND));
         }
         if ea.bonus > 0 {
-            lines.push((match ea.bonus_kind { 1 => "New stars", 3 => "Drill rewards", _ => "New medals" }.into(), format!("{}", ea.bonus), theme::SAND));
+            lines.push((match ea.bonus_kind { 1 => "New stars", 3 => "Drill rewards", 4 => "Cup trophy", _ => "New medals" }.into(), format!("{}", ea.bonus), theme::SAND));
         }
         let wallet_shown = self.report.wallet.saturating_sub(total as u64) + shown as u64;
         lines.push(("Wallet".into(), grouped(wallet_shown), theme::GOLD));

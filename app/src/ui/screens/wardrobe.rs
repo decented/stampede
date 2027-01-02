@@ -140,12 +140,28 @@ impl Screen for WardrobeScreen {
                     }
                 }
             }
+            let foot = if self.tab == 1 && ctx.profile.quality == crate::platform::data_dir::Quality::Low {
+                if portrait {
+                    "Set Graphics to Balanced+ to see Kit."
+                } else {
+                    "Switch Graphics to Balanced or High in Settings to see Kit pieces."
+                }
+            } else if portrait {
+                "Cosmetic only. Racing stays the same."
+            } else {
+                "Purely cosmetic. Same speed, turning and power-ups."
+            };
+            let foot_col = if self.tab == 1 && ctx.profile.quality == crate::platform::data_dir::Quality::Low {
+                theme::SAND
+            } else {
+                theme::TEXT_DIM
+            };
             p.text(
                 pos2(left, body.bottom() - 8.0),
                 Align2::LEFT_BOTTOM,
-                if portrait { "Cosmetic only. Racing stays the same." } else { "Purely cosmetic. Same speed, turning and power-ups." },
+                foot,
                 theme::ui_medium(11.0),
-                theme::TEXT_DIM,
+                foot_col,
             );
         });
         out

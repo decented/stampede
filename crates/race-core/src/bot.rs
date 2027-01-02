@@ -119,8 +119,21 @@ pub fn bot_input(world: &World, idx: usize, level: BotLevel) -> Input {
     let w = world;
     let r = &w.racers[idx];
     if r.effects.dismount > 0.0 {
+        let mount_at = if r.effects.le_mans {
+            let h = mix64(w.cfg.seed ^ (idx as u64 + 91));
+            let roll = (h >> 40) as f32 / (1u64 << 24) as f32;
+            let perfect_chance = match level {
+                BotLevel::Easy => 0.15,
+                BotLevel::Normal => 0.45,
+                BotLevel::Hard => 0.75,
+                BotLevel::Dummy => 0.0,
+            };
+            if roll < perfect_chance { 2.0 } else { 1.25 }
+        } else {
+            2.0
+        };
         return Input {
-            jump: r.chase_offset().length() < 2.0 && !r.prev_input.jump,
+            jump: r.chase_offset().length() < mount_at && !r.prev_input.jump,
             ..Input::default()
         };
     }

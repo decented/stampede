@@ -883,3 +883,27 @@ fn the_eaters_cake_time_line_shows_once_for_at_most_a_second_and_a_half() {
     assert!(shown as f32 * math::DT <= playful::CAKE_LINE + 0.05, "{shown} ticks");
     assert!(w.racers[0].effects.cake_eat == 0.0 || !w.racers[0].effects.cake_line(cake_time));
 }
+
+#[test]
+fn wing_glide_flag_tracks_descending_jump_hold() {
+    let mut w = race(1);
+    place(&mut w, 0, 30.0, 0.0, 16.0);
+    w.racers[0].on_ground = false;
+    w.racers[0].vel.y = 4.0;
+    w.racers[0].pos.y += 2.0;
+    w.step(&[Input { jump: true, ..Input::default() }]);
+    assert!(!w.racers[0].gliding, "never glides while rising");
+
+    w.racers[0].vel.y = -2.0;
+    w.racers[0].pos.y += 4.0;
+    w.step(&[Input { jump: true, ..Input::default() }]);
+    assert!(w.racers[0].gliding, "glides while falling with jump held");
+
+    w.step(&[Input { jump: false, ..Input::default() }]);
+    assert!(!w.racers[0].gliding, "stops gliding when jump is released");
+
+    w.racers[0].on_ground = true;
+    w.racers[0].pos.y = w.racers[0].ground_y;
+    w.step(&[Input { jump: true, ..Input::default() }]);
+    assert!(!w.racers[0].gliding, "never glides on the ground");
+}

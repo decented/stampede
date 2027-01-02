@@ -1312,6 +1312,9 @@ impl World {
         if fx.overheated {
             self.emit(Event::Overheated { racer });
         }
+        if fx.perfect_mount {
+            self.emit(Event::StartBoost { racer });
+        }
     }
 
     fn crossed(&self, a: f32, b: f32, mark: f32) -> bool {

@@ -80,6 +80,8 @@ pub enum ToHost {
     Ping { id: u32, client_t: u64 },
     /// One chunk of a [`ToHostMigration`] (appended last: variant index 8).
     Migration(MigrationPart),
+    /// Custom Nostrich kit indices (head, eyes, neck, cloth, colour), appended last: variant index 9.
+    SetKit([u8; 5]),
 }
 
 // ─── Reliable: host -> client ───────────────────────────────────────────────
@@ -131,10 +133,20 @@ pub enum ToClient {
         #[serde(deserialize_with = "bounded_seats")]
         seats: Vec<u8>,
     },
+    /// Custom Nostrich kit per racer index, sent after RaceStart (appended last:
+    /// variant index 13; older clients drop it and use varied kits).
+    Kits {
+        #[serde(deserialize_with = "bounded_kits")]
+        kits: Vec<(u8, [u8; 5])>,
+    },
 }
 
 fn bounded_seats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     fray_session::checkpoint::bounded_vec::<_, u8, MAX_SEATS>(d)
+}
+
+fn bounded_kits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u8, [u8; 5])>, D::Error> {
+    fray_session::checkpoint::bounded_vec::<_, (u8, [u8; 5]), MAX_SEATS>(d)
 }
 
 /// The pair a `stampede://keep/<host key>/<secret>` invite link carries: the
